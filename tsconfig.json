@@ -1,0 +1,17 @@
+{
+    "compilerOptions": {
+        "incremental": true,
+        "target": "es2017",
+        "experimentalDecorators": true,
+        "emitDecoratorMetadata": true,
+        "module": "commonjs",
+        "declaration": true,
+        "outDir": "./lib",
+        "esModuleInterop": true,
+        "forceConsistentCasingInFileNames": true,
+        "strict": true,
+        "exactOptionalPropertyTypes": false,
+        "skipLibCheck": true
+    },
+    "include": ["./src/**/*"]
+}

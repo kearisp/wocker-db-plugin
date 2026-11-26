@@ -1,0 +1,46 @@
+name: Prerelease tag
+description: "Resolves the prerelease name (npm dist-tag and version suffix) from the package major version: 0 → alpha, 1 → beta, 2 → gamma."
+
+outputs:
+    version:
+        description: "Package version from package.json"
+        value: ${{ steps.resolve.outputs.version }}
+    major:
+        description: "Major part of the package version"
+        value: ${{ steps.resolve.outputs.major }}
+    tag:
+        description: "Prerelease name for the major version"
+        value: ${{ steps.resolve.outputs.tag }}
+
+runs:
+    using: composite
+    steps:
+      - name: Resolve prerelease tag
+        id: resolve
+        shell: bash
+        run: |
+            VERSION=$(node -p "require('./package.json').version")
+            MAJOR=${VERSION%%.*}
+
+            case "$MAJOR" in
+                0)
+                    TAG="alpha"
+                    ;;
+                1)
+                    TAG="beta"
+                    ;;
+                2)
+                    TAG="gamma"
+                    ;;
+                *)
+                    echo "❌ Unsupported major version: $MAJOR"
+                    exit 1
+                    ;;
+            esac
+
+            echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+            echo "major=$MAJOR" >> "$GITHUB_OUTPUT"
+            echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+
+            echo "Version: $VERSION"
+            echo "Resolved prerelease tag: $TAG"
