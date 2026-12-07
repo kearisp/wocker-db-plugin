@@ -1,0 +1,34 @@
+name: Setup readme
+description: "A composite GitHub Action that updates README badges (workflow names and URLs) to reflect the specified branch (e.g., beta, main) and prerelease tag (alpha, beta, gamma)."
+
+inputs:
+    branch_name:
+        required: true
+        description: "Branch name"
+    tag:
+        required: false
+        default: "beta"
+        description: "Prerelease tag used for the workflow badge label and the coverage badge file name"
+
+runs:
+    using: composite
+    steps:
+      - name: Update README badges for prerelease
+        env:
+            BRANCH_NAME: ${{ inputs.branch_name }}
+            TAG: ${{ inputs.tag }}
+        shell: bash
+        run: |
+            if [ -z "${BRANCH_NAME}" ]; then
+                echo "❌ BRANCH_NAME is empty"
+                exit 1
+            fi
+            if [ -z "${TAG}" ]; then
+                echo "❌ TAG is empty"
+                exit 1
+            fi
+            echo "Branch is $BRANCH_NAME, tag is $TAG"
+            sed -i "s/\[\!\[Publish]/[![${TAG^}]/g" README.md
+            sed -i "s#publish-latest.yml#publish-beta.yml#g" README.md
+            sed -i "s#badge.svg?event=release#badge.svg?branch=${BRANCH_NAME}\\&event=pull_request#g" README.md
+            sed -i "s/-latest.svg/-${TAG}.svg/g" README.md

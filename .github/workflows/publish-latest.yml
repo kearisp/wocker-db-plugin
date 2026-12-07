@@ -1,0 +1,88 @@
+name: Latest
+
+on:
+    release:
+        types:
+          - published
+
+jobs:
+    publish:
+        name: Publish latest
+        runs-on: ubuntu-latest
+        environment: publish
+        permissions:
+            contents: read
+            id-token: write
+        steps:
+          - name: Checkout code
+            uses: actions/checkout@v7
+
+          - name: Setup Node.js
+            uses: actions/setup-node@v7
+            with:
+                node-version: 24
+                registry-url: "https://registry.npmjs.org"
+
+          - name: Cache dependencies
+            uses: actions/cache@v6
+            with:
+                path: ~/.npm
+                key: ${{ runner.os }}-npm-${{ hashFiles('**/package.json') }}
+                restore-keys: |
+                    ${{ runner.os }}-npm-
+
+          - name: Install dependencies
+            shell: bash
+            run: npm install
+
+          - name: Test
+            uses: ./.github/actions/test
+            timeout-minutes: 5
+            with:
+                version: "latest"
+                gist_token: ${{ secrets.GIST_TOKEN }}
+                gist_id: ${{ secrets.GIST_ID }}
+
+          - name: Publish latest to NPM
+            if: ${{ github.repository_owner == 'kearisp' }}
+            shell: bash
+            env:
+                NODE_AUTH_TOKEN: ${{ secrets.NODE_AUTH_TOKEN }}
+            run: npm publish --provenance --access public
+
+    unpublish-prerelease:
+        name: Unpublish prereleases
+        if: ${{ github.repository_owner == 'kearisp' }}
+        runs-on: ubuntu-latest
+        environment: publish
+        needs: publish
+        steps:
+          - name: Checkout code
+            uses: actions/checkout@v7
+
+          - name: Setup Node.js
+            uses: actions/setup-node@v7
+            with:
+                node-version: 24
+                registry-url: "https://registry.npmjs.org"
+
+          - name: Unpublish prereleases of the released version
+            shell: bash
+            env:
+                NODE_AUTH_TOKEN: ${{ secrets.NODE_AUTH_TOKEN }}
+            run: |
+                PACKAGE_NAME=$(npm pkg get name | sed -e 's/^"//' -e 's/"$//')
+                PACKAGE_VERSION=$(npm pkg get version | sed -e 's/^"//' -e 's/"$//')
+                ESCAPED_VERSION=$(printf '%s' "$PACKAGE_VERSION" | sed 's/\./\\./g')
+                VERSIONS=$(npm view $PACKAGE_NAME versions --json | jq -r '.[]')
+                # Any prerelease name, not only the current one: older ones were published as beta whatever the major
+                PRERELEASE_VERSIONS=$(echo "$VERSIONS" | grep -E "^$ESCAPED_VERSION-[a-z]+\.[0-9]+$" || echo "")
+
+                echo "$PACKAGE_NAME@$PACKAGE_VERSION"
+                echo "PRERELEASE_VERSIONS: $PRERELEASE_VERSIONS"
+
+                for VERSION in $PRERELEASE_VERSIONS; do
+                    echo "Unpublishing $VERSION"
+                    npm deprecate $PACKAGE_NAME@$VERSION "This is a prerelease version. Why can't it be deleted?" || echo ""
+                    npm unpublish $PACKAGE_NAME@$VERSION --force || echo ""
+                done
