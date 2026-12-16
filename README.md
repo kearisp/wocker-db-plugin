@@ -6,7 +6,7 @@
 
 [![npm total downloads](https://img.shields.io/npm/dt/@wocker/db-plugin.svg)](https://www.npmjs.com/package/@wocker/db-plugin)
 [![bundle size](https://img.shields.io/bundlephobia/minzip/@wocker/db-plugin)](https://bundlephobia.com/package/@wocker/db-plugin)
-![Coverage](https://gist.githubusercontent.com/kearisp/f17f46c6332ea3bb043f27b0bddefa9f/raw/coverage-wocker-db-plugin-latest.svg)
+[![Coverage](https://gist.githubusercontent.com/kearisp/f17f46c6332ea3bb043f27b0bddefa9f/raw/coverage-wocker-db-plugin-latest.svg)](https://github.com/kearisp/wocker-db-plugin/actions/workflows/publish-latest.yml)
 
 One plugin for the database containers of wocker. It is meant to replace the separate
 `mariadb`, `pgsql`, `mongodb`, `redis`, `memcached` and `elastic` plugins. Every database type is a
@@ -193,9 +193,10 @@ admin tool:
   ran; a Redis instance without an image gets the default image of this plugin;
 - containers are not recreated: an instance keeps its container name (`mariadb-<name>.ws`,
   `pgsql-<name>.ws`, `redis-<name>.ws`, `memcached-<name>.ws`, `mongodb-<name>.ws`);
-- data stays where it was: `<data dir>/db/<provider>/<name>` for the filesystem storage (Redis keeps it in
-  `<data dir>/plugins/redis/<name>`, where its old plugin had it, and new Redis instances use that too) and
-  the `wocker-<provider>-<name>` volume (or the custom one) for the volume storage;
+- data stays where it was: `<data dir>/db/<provider>/<name>` for the filesystem storage and
+  the `wocker-<provider>-<name>` volume (or the custom one) for the volume storage. The exception is Redis on the
+  filesystem storage: its old plugin had the data in `<data dir>/plugins/redis/<name>`, and `ws db:start` moves
+  it to `<data dir>/db/redis/<name>` (see [Redis data directory](#redis-data-directory));
 - the admin container keeps the hostname it had (for Redis Commander, the `domain` of the old plugin), and
   pgAdmin keeps its login;
 - every old plugin had a default instance of its own, and there is one for all the providers here: the
@@ -249,10 +250,23 @@ volume or the data directory is shared, nothing was copied. So:
   `pgsql:destroy`, `redis:destroy`, `mongodb:destroy`, ...) removes the container and the data that the
   migrated instance uses. Remove the old plugin instead: `ws plugin:remove <plugin>` leaves the data
   where it is;
-- **don't remove the directory of the old plugin by hand.** `<data dir>/plugins/redis/` holds the data of the
-  Redis instances on the filesystem storage, the migrated ones and the new ones alike. The config of an old
+- **don't remove `<data dir>/plugins/redis/` by hand** until every Redis instance on the filesystem storage has
+  been started with this plugin: it holds the data that was not moved yet. The config of an old
   plugin (`<data dir>/plugins/<plugin>/config.json`) can be deleted on its own if you want it gone;
 - don't manage one instance with both plugins: settings changed by one of them are not seen by the other.
+
+### Redis data directory
+
+Redis instances on the filesystem storage keep their data in `<data dir>/db/redis/<name>`. The old `redis` plugin
+and version 1.0.0 of this one kept it in `<data dir>/plugins/redis/<name>`. When that directory exists,
+`ws db:start` stops the instance, also without `--restart`, moves the data in a temporary container
+(`redis-<name>-migration.ws`) and starts the instance with the new directory.
+
+- Nothing is overwritten: when both directories have data, the command stops with an error and you choose which
+  one to keep.
+- A move that was interrupted is repeated on the next start.
+- If you still use the old plugin, update it to 1.0.18 or newer: older versions look for the data only in the old
+  directory.
 
 ## Config
 

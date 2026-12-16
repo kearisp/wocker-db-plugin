@@ -1,15 +1,14 @@
 import {describe, it, expect, jest, beforeEach, afterEach} from "@jest/globals";
-import {FileSystem, FileSystemDriver} from "@wocker/core";
 import {vol} from "memfs";
 import Path from "path";
-import {Duplex} from "stream";
+import {DbTestContext} from "../../test/DbTestContext";
 import {PgsqlProvider} from "./PgsqlProvider";
 import {PgsqlInstance} from "../makes/PgsqlInstance";
-import {BackupService} from "../services/BackupService";
 import {DbProvider} from "../types/DbProvider";
 import {StorageType} from "../types/StorageType";
 
 jest.mock("@wocker/prompts", () => ({
+    ...jest.requireActual<object>("@wocker/prompts"),
     promptConfirm: jest.fn(),
     promptInput: jest.fn(),
     promptSelect: jest.fn()
@@ -24,32 +23,13 @@ const prompts = require("@wocker/prompts") as {
 
 
 describe("PgsqlProvider", () => {
-    let dir: string,
+    let ctx: DbTestContext,
+        dockerService: DbTestContext["dockerService"],
+        dir: string,
         appDir: string,
         pluginDir: string;
 
-    const container = {
-        inspect: jest.fn<() => Promise<any>>(),
-        start: jest.fn<() => Promise<void>>()
-    };
-
-    const dockerService = {
-        pullImage: jest.fn<(tag: string) => Promise<void>>(),
-        removeContainer: jest.fn<(name: string) => Promise<void>>(),
-        getContainer: jest.fn<(name: string) => Promise<any>>(),
-        createContainer: jest.fn<(params: any) => Promise<any>>(),
-        hasVolume: jest.fn<(name: string) => Promise<boolean>>(),
-        createVolume: jest.fn<(name: string) => Promise<void>>(),
-        rmVolume: jest.fn<(name: string) => Promise<void>>(),
-        attachStream: jest.fn<(stream: any) => Promise<any>>()
-    };
-
-    const make = () => {
-        const appFs = new FileSystem(appDir, vol as unknown as FileSystemDriver),
-              backupService = new BackupService(appFs as any, {fs: new FileSystem(pluginDir, vol as unknown as FileSystemDriver)} as any);
-
-        return new PgsqlProvider(appFs as any, dockerService as any, backupService);
-    };
+    const make = () => ctx.get(PgsqlProvider);
 
     const instance = (params: Partial<PgsqlInstance.Params> = {}) => {
         return new PgsqlInstance({
@@ -61,67 +41,9 @@ describe("PgsqlProvider", () => {
         });
     };
 
-    /**
-     * A container that runs tools: it records what was run, answers with the given output and exit code,
-     * and keeps what was written to the stdin of the tool.
-     */
-    const toolContainer = (options: {output?: string; error?: string; exitCode?: number} = {}) => {
-        const execs: any[] = [],
-              stdin: Buffer[] = [];
-
-        return {
-            execs,
-            stdin,
-            start: jest.fn<() => Promise<void>>().mockResolvedValue(undefined),
-            stop: jest.fn<() => Promise<void>>().mockResolvedValue(undefined),
-            remove: jest.fn<() => Promise<void>>().mockResolvedValue(undefined),
-            modem: {
-                demuxStream: (stream: Duplex, stdout: NodeJS.WritableStream, stderr: NodeJS.WritableStream) => {
-                    stream.on("data", (chunk: Buffer) => stdout.write(chunk));
-
-                    if(options.error) {
-                        stderr.write(options.error);
-                    }
-                }
-            },
-            exec: async (params: any) => {
-                execs.push(params);
-
-                const stream = new Duplex({
-                    read() {},
-                    write(chunk, _encoding, callback) {
-                        stdin.push(Buffer.from(chunk));
-                        callback();
-                    },
-                    final(callback) {
-                        this.push(null);
-                        callback();
-                    }
-                });
-
-                return {
-                    start: async () => {
-                        if(!params.AttachStdin) {
-                            setImmediate(() => {
-                                if(options.output) {
-                                    stream.push(options.output);
-                                }
-
-                                stream.push(null);
-                            });
-                        }
-
-                        return stream;
-                    },
-                    inspect: async () => ({ExitCode: options.exitCode ?? 0})
-                };
-            }
-        };
-    };
-
     const backupFile = (...parts: string[]) => Path.join(pluginDir, "backups", ...parts);
 
-    beforeEach(() => {
+    beforeEach(async () => {
         vol.reset();
         dir = "/wocker";
         appDir = Path.join(dir, "app");
@@ -131,11 +53,8 @@ describe("PgsqlProvider", () => {
 
         jest.resetAllMocks();
 
-        dockerService.getContainer.mockResolvedValue(null);
-        dockerService.hasVolume.mockResolvedValue(false);
-        dockerService.createContainer.mockResolvedValue(container);
-        container.inspect.mockResolvedValue({State: {Running: false}});
-        jest.spyOn(console, "info").mockImplementation(() => {});
+        ctx = await DbTestContext.build({dir: appDir});
+        dockerService = ctx.dockerService;
     });
 
     afterEach(() => {
@@ -171,8 +90,8 @@ describe("PgsqlProvider", () => {
                 },
                 ports: undefined
             });
-            expect(container.start).toHaveBeenCalledTimes(1);
-            expect(console.info).toHaveBeenCalledWith("Started main at pgsql-main.ws");
+            expect(await ctx.status("pgsql-main.ws")).toBe("running");
+            expect(ctx.stdout).toContain("Started main at pgsql-main.ws\n");
         });
 
         it("leaves it to Docker to create the data directory, as the old plugin did", async () => {
@@ -203,7 +122,7 @@ describe("PgsqlProvider", () => {
                 containerName: "pgsql-default.ws",
                 storage: StorageType.VOLUME,
                 volume: "wocker-pgsql-default"
-            }));
+            }), {restart: true});
 
             expect(dockerService.createVolume).toHaveBeenCalledWith("wocker-pgsql-default");
         });
@@ -219,7 +138,7 @@ describe("PgsqlProvider", () => {
         });
 
         it("keeps an existing volume and a custom volume name", async () => {
-            dockerService.hasVolume.mockResolvedValue(true);
+            await ctx.createVolumes("shared");
 
             await make().start(instance({storage: StorageType.VOLUME, volume: "shared"}));
 
@@ -238,17 +157,19 @@ describe("PgsqlProvider", () => {
         });
 
         it("only starts a container that already exists, and recreates it on restart", async () => {
-            dockerService.getContainer.mockResolvedValue(container);
+            const {id} = await ctx.create("pgsql-main.ws");
 
             await make().start(instance());
 
             expect(dockerService.createContainer).not.toHaveBeenCalled();
-
-            dockerService.getContainer.mockResolvedValue(null);
+            expect(await ctx.status("pgsql-main.ws")).toBe("running");
 
             await make().start(instance(), {restart: true});
 
             expect(dockerService.removeContainer).toHaveBeenCalledWith("pgsql-main.ws");
+            expect(dockerService.createContainer).toHaveBeenCalledTimes(1);
+            expect(await ctx.status("pgsql-main.ws")).toBe("running");
+            expect((await ctx.container("pgsql-main.ws"))?.id).not.toBe(id);
         });
 
         it("refuses an external instance, a name that could leave the data directory and an unknown storage", async () => {
@@ -282,13 +203,15 @@ describe("PgsqlProvider", () => {
         });
 
         it("removes the default volume and keeps a custom one", async () => {
-            dockerService.hasVolume.mockResolvedValue(true);
+            await ctx.createVolumes("shared");
+            await ctx.create("pgsql-main.ws", {volumes: ["wocker-pgsql-main:/data"]});
 
             await make().destroy(instance({storage: StorageType.VOLUME}));
             await make().destroy(instance({storage: StorageType.VOLUME, volume: "shared"}));
 
             expect(dockerService.rmVolume).toHaveBeenCalledTimes(1);
             expect(dockerService.rmVolume).toHaveBeenCalledWith("wocker-pgsql-main");
+            expect(await ctx.volumes()).toEqual(["shared"]);
         });
 
         it("does not touch an external instance, and refuses a name that could leave the data directory", async () => {
@@ -361,12 +284,11 @@ describe("PgsqlProvider", () => {
 
     describe("clients", () => {
         it("lists the databases that are not templates", async () => {
-            const tool = toolContainer({output: "app\npostgres\nshop\n"});
-
-            dockerService.getContainer.mockResolvedValue(tool);
+            await ctx.run("pgsql-main.ws");
+            ctx.exec.for("pgsql-main.ws").reply({stdout: "app\npostgres\nshop\n"});
 
             expect(await make().databases(instance())).toEqual(["app", "postgres", "shop"]);
-            expect(tool.execs[0]).toEqual(expect.objectContaining({
+            expect(ctx.exec.calls[0].params).toEqual(expect.objectContaining({
                 Cmd: [
                     "psql", "-U", "app", "-At", "-d", "postgres",
                     "-c", "SELECT datname FROM pg_database WHERE NOT datistemplate ORDER BY datname"
@@ -376,7 +298,8 @@ describe("PgsqlProvider", () => {
         });
 
         it("fails with what the tool said when it fails", async () => {
-            dockerService.getContainer.mockResolvedValue(toolContainer({error: "FATAL: password authentication failed\n", exitCode: 2}));
+            await ctx.run("pgsql-main.ws");
+            ctx.exec.for("pgsql-main.ws").reply({stderr: "FATAL: password authentication failed\n", exitCode: 2});
 
             await expect(make().databases(instance())).rejects.toThrow("FATAL: password authentication failed");
         });
@@ -386,35 +309,24 @@ describe("PgsqlProvider", () => {
         });
 
         it("opens psql, in the given database or in the one of the user", async () => {
-            const exec = jest.fn<(params: any) => void>(),
-                  tool = {
-                      exec: async (params: any) => {
-                          exec(params);
-
-                          return {start: async () => "stream"};
-                      }
-                  };
-
-            dockerService.getContainer.mockResolvedValue(tool);
+            await ctx.run("pgsql-main.ws");
 
             await make().connect(instance(), {database: "shop"});
             await make().connect(instance());
 
-            expect(exec).toHaveBeenNthCalledWith(1, expect.objectContaining({Cmd: ["psql", "-U", "app", "-d", "shop"], Env: ["PGPASSWORD=pw"]}));
-            expect(exec).toHaveBeenNthCalledWith(2, expect.objectContaining({Cmd: ["psql", "-U", "app"]}));
+            expect(ctx.exec.calls[0].params).toEqual(expect.objectContaining({Cmd: ["psql", "-U", "app", "-d", "shop"], Env: ["PGPASSWORD=pw"]}));
+            expect(ctx.exec.calls[1].params).toEqual(expect.objectContaining({Cmd: ["psql", "-U", "app"]}));
             expect(dockerService.attachStream).toHaveBeenCalledTimes(2);
         });
 
         it("prints a dump to the output", async () => {
-            const tool = toolContainer({output: "-- dump\n"}),
-                  write = jest.spyOn(process.stdout, "write").mockImplementation(() => true);
-
-            dockerService.getContainer.mockResolvedValue(tool);
+            await ctx.run("pgsql-main.ws");
+            ctx.exec.for("pgsql-main.ws").reply({stdout: "-- dump\n"});
 
             await make().dump(instance(), {database: "shop"});
 
-            expect(tool.execs[0].Cmd).toEqual(["pg_dump", "-U", "app", "-d", "shop"]);
-            expect(write).toHaveBeenCalled();
+            expect(ctx.exec.calls[0].params.Cmd).toEqual(["pg_dump", "-U", "app", "-d", "shop"]);
+            expect(ctx.stdout).toContain("-- dump\n");
         });
     });
 
@@ -422,9 +334,7 @@ describe("PgsqlProvider", () => {
         const external = () => instance({host: "db.example.com", port: 5433});
 
         it("runs the tools in a temporary container of the host network, and removes it", async () => {
-            const tool = toolContainer({output: "shop\n"});
-
-            dockerService.createContainer.mockResolvedValue(tool);
+            ctx.exec.for("pgsql-main.ws").reply({stdout: "shop\n"});
 
             expect(await make().databases(external())).toEqual(["shop"]);
             expect(dockerService.createContainer).toHaveBeenCalledWith({
@@ -435,42 +345,37 @@ describe("PgsqlProvider", () => {
                 cmd: ["sh"],
                 networkMode: "host"
             });
-            expect(tool.start).toHaveBeenCalledTimes(1);
-            expect(tool.execs[0].Cmd).toEqual(expect.arrayContaining(["--host", "db.example.com", "--port", "5433"]));
-            expect(tool.stop).toHaveBeenCalledTimes(1);
-            expect(tool.remove).toHaveBeenCalledTimes(1);
+            expect(ctx.exec.calls[0].params.Cmd).toEqual(expect.arrayContaining(["--host", "db.example.com", "--port", "5433"]));
+            expect(await ctx.container("pgsql-main.ws")).toBeNull();
         });
 
         it("removes the temporary container when the tool fails", async () => {
-            const tool = toolContainer({exitCode: 1, error: "boom"});
-
-            dockerService.createContainer.mockResolvedValue(tool);
+            ctx.exec.for("pgsql-main.ws").reply({exitCode: 1, stderr: "boom"});
 
             await expect(make().databases(external())).rejects.toThrow("boom");
-            expect(tool.remove).toHaveBeenCalledTimes(1);
+            expect(await ctx.container("pgsql-main.ws")).toBeNull();
         });
     });
 
     describe("backups", () => {
         it("writes a dump into the directory of this plugin", async () => {
-            const tool = toolContainer({output: "-- dump\nCREATE TABLE x ();\n"});
-
-            dockerService.getContainer.mockResolvedValue(tool);
+            await ctx.run("pgsql-main.ws");
+            ctx.exec.for("pgsql-main.ws").reply({stdout: "-- dump\nCREATE TABLE x ();\n"});
 
             await make().backup(instance(), {database: "shop", filename: "a.sql"});
 
-            expect(tool.execs[0]).toEqual(expect.objectContaining({
+            expect(ctx.exec.calls[0].params).toEqual(expect.objectContaining({
                 Cmd: ["pg_dump", "-U", "app", "--if-exists", "--no-comments", "-c", "-d", "shop"],
                 Env: ["PGPASSWORD=pw"]
             }));
             expect(vol.readFileSync(backupFile("main", "shop", "a.sql"), "utf8")).toBe("-- dump\nCREATE TABLE x ();\n");
-            expect(console.info).toHaveBeenCalledWith("Backup created");
+            expect(ctx.stdout).toContain("Backup created\n");
             expect(vol.existsSync(Path.join(appDir, "plugins", "pgsql"))).toBe(false);
         });
 
         it("asks for the database and the file name that were not passed", async () => {
-            dockerService.getContainer.mockResolvedValueOnce(toolContainer({output: "shop\n"}));
-            dockerService.getContainer.mockResolvedValueOnce(toolContainer({output: "x"}));
+            await ctx.run("pgsql-main.ws");
+            ctx.exec.for("pgsql-main.ws").reply({stdout: "shop\n"}, {stdout: "x"});
             prompts.promptSelect.mockResolvedValue("shop");
             prompts.promptInput.mockResolvedValue("night");
 
@@ -480,40 +385,40 @@ describe("PgsqlProvider", () => {
         });
 
         it("does not leave a broken file when the dump fails", async () => {
-            dockerService.getContainer.mockResolvedValue(toolContainer({output: "partial", exitCode: 3}));
+            await ctx.run("pgsql-main.ws");
+            ctx.exec.for("pgsql-main.ws").reply({stdout: "partial", exitCode: 3});
 
             await expect(make().backup(instance(), {database: "shop", filename: "a.sql"})).rejects.toThrow("Backup failed with exit code 3");
             expect(vol.existsSync(backupFile("main", "shop", "a.sql"))).toBe(false);
         });
 
         it("refuses a file name that could leave the backup directory", async () => {
-            dockerService.getContainer.mockResolvedValue(toolContainer());
+            await ctx.run("pgsql-main.ws");
 
             await expect(make().backup(instance(), {database: "shop", filename: "../../x.sql"})).rejects.toThrow("Invalid backup file name");
         });
 
         it("restores from the directory of this plugin, and stops at the first error", async () => {
-            const tool = toolContainer();
-
             vol.mkdirSync(backupFile("main", "shop"), {recursive: true});
             vol.writeFileSync(backupFile("main", "shop", "a.sql"), "SELECT 1;\n");
-            dockerService.getContainer.mockResolvedValue(tool);
+            await ctx.run("pgsql-main.ws");
 
             await make().restore(instance(), {database: "shop", filename: "a.sql"});
 
-            expect(tool.execs[0]).toEqual(expect.objectContaining({
+            expect(ctx.exec.calls[0].params).toEqual(expect.objectContaining({
                 Cmd: ["psql", "--set", "ON_ERROR_STOP=on", "-U", "app", "-d", "shop"],
                 Env: ["PGPASSWORD=pw"],
                 AttachStdin: true
             }));
-            expect(Buffer.concat(tool.stdin).toString()).toBe("SELECT 1;\n");
-            expect(console.info).toHaveBeenCalledWith("Restored");
+            expect(ctx.exec.calls[0].stdin.toString()).toBe("SELECT 1;\n");
+            expect(ctx.stdout).toContain("Restored\n");
         });
 
         it("fails the restore when the tool does", async () => {
             vol.mkdirSync(backupFile("main", "shop"), {recursive: true});
             vol.writeFileSync(backupFile("main", "shop", "a.sql"), "x");
-            dockerService.getContainer.mockResolvedValue(toolContainer({exitCode: 3}));
+            await ctx.run("pgsql-main.ws");
+            ctx.exec.for("pgsql-main.ws").reply({exitCode: 3});
 
             await expect(make().restore(instance(), {database: "shop", filename: "a.sql"})).rejects.toThrow("Restore failed with exit code 3");
         });
@@ -552,7 +457,11 @@ describe("PgsqlProvider", () => {
     });
 
     describe("fromLegacy", () => {
-        const provider = new PgsqlProvider({} as any, {} as any, {} as any);
+        let provider: PgsqlProvider;
+
+        beforeEach(() => {
+            provider = make();
+        });
 
         it("reads a config of the old plugin", () => {
             const legacy = provider.fromLegacy({

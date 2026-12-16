@@ -1,14 +1,17 @@
 import {describe, it, expect, jest, beforeEach, afterEach} from "@jest/globals";
-import {FileSystem, FileSystemDriver} from "@wocker/core";
 import {vol} from "memfs";
 import Path from "path";
+import {Duplex} from "stream";
+import {DbTestContext} from "../../test/DbTestContext";
 import {RedisProvider} from "./RedisProvider";
 import {RedisInstance} from "../makes/RedisInstance";
 import {DbProvider} from "../types/DbProvider";
 import {StorageType} from "../types/StorageType";
+import {REDIS_MIGRATION_MARKER} from "../env";
 
 
 jest.mock("@wocker/prompts", () => ({
+    ...jest.requireActual<object>("@wocker/prompts"),
     promptConfirm: jest.fn(),
     promptInput: jest.fn(),
     promptSelect: jest.fn()
@@ -23,26 +26,12 @@ const prompts = require("@wocker/prompts") as {
 
 
 describe("RedisProvider", () => {
-    let dir: string,
+    let ctx: DbTestContext,
+        dockerService: DbTestContext["dockerService"],
+        dir: string,
         appDir: string;
 
-    const container = {
-        inspect: jest.fn<() => Promise<any>>(),
-        start: jest.fn<() => Promise<void>>()
-    };
-
-    const dockerService = {
-        pullImage: jest.fn<(tag: string) => Promise<void>>(),
-        removeContainer: jest.fn<(name: string) => Promise<void>>(),
-        getContainer: jest.fn<(name: string) => Promise<any>>(),
-        createContainer: jest.fn<(params: any) => Promise<any>>(),
-        hasVolume: jest.fn<(name: string) => Promise<boolean>>(),
-        createVolume: jest.fn<(name: string) => Promise<void>>(),
-        rmVolume: jest.fn<(name: string) => Promise<void>>(),
-        attachStream: jest.fn<(stream: any) => Promise<any>>()
-    };
-
-    const make = () => new RedisProvider(new FileSystem(appDir, vol as unknown as FileSystemDriver) as any, dockerService as any);
+    const make = () => ctx.get(RedisProvider);
 
     const instance = (params: Partial<RedisInstance.Params> = {}) => {
         return new RedisInstance({
@@ -52,10 +41,10 @@ describe("RedisProvider", () => {
         });
     };
 
-    // Where the old redis plugin kept the data of an instance
-    const dataDir = (name = "main") => Path.join(appDir, "plugins", "redis", name);
+    const dataDir = (name = "main") => Path.join(appDir, "db", "redis", name);
+    const oldDataDir = (name = "main") => Path.join(appDir, "plugins", "redis", name);
 
-    beforeEach(() => {
+    beforeEach(async () => {
         vol.reset();
         dir = "/wocker";
         appDir = Path.join(dir, "app");
@@ -64,11 +53,8 @@ describe("RedisProvider", () => {
 
         jest.resetAllMocks();
 
-        dockerService.getContainer.mockResolvedValue(null);
-        dockerService.hasVolume.mockResolvedValue(false);
-        dockerService.createContainer.mockResolvedValue(container);
-        container.inspect.mockResolvedValue({State: {Running: false}});
-        jest.spyOn(console, "info").mockImplementation(() => {});
+        ctx = await DbTestContext.build({dir: appDir});
+        dockerService = ctx.dockerService;
     });
 
     afterEach(() => {
@@ -114,7 +100,7 @@ describe("RedisProvider", () => {
     });
 
     describe("start", () => {
-        it("creates the container the way the old plugin did, with data in plugins/redis/<name>", async () => {
+        it("creates the container the way the old plugin did, with data in db/redis/<name>", async () => {
             await make().start(instance());
 
             expect(dockerService.pullImage).toHaveBeenCalledWith("redis:8.6");
@@ -129,8 +115,8 @@ describe("RedisProvider", () => {
                 ports: undefined
             });
             expect(vol.existsSync(dataDir())).toBe(true);
-            expect(container.start).toHaveBeenCalledTimes(1);
-            expect(console.info).toHaveBeenCalledWith("Started main at redis-main.ws");
+            expect(await ctx.status("redis-main.ws")).toBe("running");
+            expect(ctx.stdout).toContain("Started main at redis-main.ws\n");
         });
 
         it("protects the server with the password", async () => {
@@ -163,7 +149,7 @@ describe("RedisProvider", () => {
         });
 
         it("keeps an existing volume and a custom volume name", async () => {
-            dockerService.hasVolume.mockResolvedValue(true);
+            await ctx.createVolumes("shared");
 
             await make().start(instance({storage: StorageType.VOLUME, volume: "shared"}));
 
@@ -174,34 +160,138 @@ describe("RedisProvider", () => {
         });
 
         it("only starts a container that already exists, and recreates it on restart", async () => {
-            dockerService.getContainer.mockResolvedValue(container);
+            const {id} = await ctx.create("redis-main.ws");
 
             await make().start(instance());
 
             expect(dockerService.createContainer).not.toHaveBeenCalled();
             expect(dockerService.pullImage).not.toHaveBeenCalled();
-            expect(container.start).toHaveBeenCalledTimes(1);
-
-            dockerService.getContainer.mockResolvedValue(null);
+            expect(await ctx.status("redis-main.ws")).toBe("running");
 
             await make().start(instance(), {restart: true});
 
             expect(dockerService.removeContainer).toHaveBeenCalledWith("redis-main.ws");
             expect(dockerService.createContainer).toHaveBeenCalledTimes(1);
+            expect(await ctx.status("redis-main.ws")).toBe("running");
+            expect((await ctx.container("redis-main.ws"))?.id).not.toBe(id);
         });
 
         it("does not start a container that is running", async () => {
-            dockerService.getContainer.mockResolvedValue(container);
-            container.inspect.mockResolvedValue({State: {Running: true}});
+            await ctx.run("redis-main.ws");
 
             await make().start(instance());
 
-            expect(container.start).not.toHaveBeenCalled();
+            expect(dockerService.createContainer).not.toHaveBeenCalled();
+            expect(ctx.stdout).not.toContain("Started");
         });
 
         it("refuses an external instance and a name that could leave the data directory", async () => {
             await expect(make().start(instance({host: "cache.example.com"}))).rejects.toThrow("is external");
             await expect(make().start(instance({name: "../x"}))).rejects.toThrow("is invalid");
+        });
+    });
+
+    describe("moving data from plugins/redis/<name>", () => {
+        const writeFile = (path: string, data: string) => {
+            vol.mkdirSync(Path.dirname(path), {recursive: true});
+            vol.writeFileSync(path, data);
+        };
+
+        // The mock doesn't run the script of the container, so the files are moved here.
+        const mockMigration = (name = "main") => {
+            ctx.containers.onStart(`redis-${name}-migration.ws`, () => {
+                vol.cpSync(oldDataDir(name), dataDir(name), {recursive: true});
+                vol.rmSync(Path.join(oldDataDir(name), "dump.rdb"));
+
+                return {exitCode: 0};
+            });
+        };
+
+        it("stops redis, moves the data in a container and starts redis with the new directory", async () => {
+            mockMigration();
+            writeFile(Path.join(oldDataDir(), "dump.rdb"), "data");
+
+            await make().start(instance());
+
+            expect(dockerService.removeContainer.mock.calls[0]).toEqual(["redis-main.ws"]);
+            expect(dockerService.createContainer.mock.calls.map(([params]) => [params.name, params.volumes])).toEqual([
+                ["redis-main-migration.ws", [`${oldDataDir()}:/old`, `${dataDir()}:/new`]],
+                ["redis-main.ws", [`${dataDir()}:/data`]]
+            ]);
+            expect(dockerService.removeContainer).toHaveBeenLastCalledWith("redis-main-migration.ws");
+            expect(vol.existsSync(oldDataDir())).toBe(false);
+            expect(vol.readFileSync(Path.join(dataDir(), "dump.rdb"), "utf8")).toBe("data");
+        });
+
+        it("moves the directory a renamed instance has kept", async () => {
+            mockMigration("cache");
+            writeFile(Path.join(oldDataDir("cache"), "dump.rdb"), "data");
+
+            await make().start(instance({name: "redis-cache", containerName: "redis-cache.ws", volume: "cache"}));
+
+            expect(vol.existsSync(oldDataDir("cache"))).toBe(false);
+            expect(vol.existsSync(Path.join(dataDir("cache"), "dump.rdb"))).toBe(true);
+        });
+
+        it("does not overwrite data in the new directory", async () => {
+            writeFile(Path.join(oldDataDir(), "dump.rdb"), "old");
+            writeFile(Path.join(dataDir(), "dump.rdb"), "new");
+
+            await expect(make().start(instance())).rejects.toThrow("is not empty");
+
+            expect(dockerService.removeContainer).not.toHaveBeenCalled();
+            expect(dockerService.createContainer).not.toHaveBeenCalled();
+            expect(vol.readFileSync(Path.join(dataDir(), "dump.rdb"), "utf8")).toBe("new");
+        });
+
+        it("repeats a move that was interrupted", async () => {
+            mockMigration();
+            writeFile(Path.join(oldDataDir(), "dump.rdb"), "data");
+            writeFile(Path.join(dataDir(), "dump.rdb"), "da");
+            writeFile(Path.join(dataDir(), REDIS_MIGRATION_MARKER), "");
+
+            await make().start(instance());
+
+            expect(vol.existsSync(oldDataDir())).toBe(false);
+            expect(vol.readFileSync(Path.join(dataDir(), "dump.rdb"), "utf8")).toBe("data");
+        });
+
+        it("keeps the old directory and does not start redis when the move fails", async () => {
+            ctx.containers.onStart("redis-main-migration.ws", {stderr: "No space left on device", exitCode: 1});
+            writeFile(Path.join(oldDataDir(), "dump.rdb"), "data");
+
+            await expect(make().start(instance())).rejects.toThrow("No space left on device");
+
+            expect(await ctx.container("redis-main.ws")).toBeNull();
+            expect(dockerService.removeContainer).toHaveBeenLastCalledWith("redis-main-migration.ws");
+            expect(vol.existsSync(Path.join(oldDataDir(), "dump.rdb"))).toBe(true);
+        });
+
+        it("leaves the old directory of an instance on the volume storage alone", async () => {
+            writeFile(Path.join(oldDataDir(), "dump.rdb"), "data");
+
+            await make().start(instance({storage: StorageType.VOLUME}));
+
+            expect(dockerService.createContainer).toHaveBeenCalledTimes(1);
+            expect(vol.existsSync(oldDataDir())).toBe(true);
+        });
+
+        it("does not take the config of the old plugin for data", async () => {
+            writeFile(oldDataDir("config.json"), "{}");
+
+            await make().start(instance({name: "config.json"}));
+            await make().destroy(instance({name: "config.json"}));
+
+            expect(dockerService.createContainer).toHaveBeenCalledTimes(1);
+            expect(vol.readFileSync(oldDataDir("config.json"), "utf8")).toBe("{}");
+        });
+
+        it("removes the old directory on destroy", async () => {
+            writeFile(Path.join(oldDataDir(), "dump.rdb"), "data");
+
+            await make().destroy(instance());
+
+            expect(vol.existsSync(oldDataDir())).toBe(false);
         });
     });
 
@@ -229,13 +319,15 @@ describe("RedisProvider", () => {
         });
 
         it("removes the default volume and keeps a custom one", async () => {
-            dockerService.hasVolume.mockResolvedValue(true);
+            await ctx.createVolumes("shared");
+            await ctx.create("redis-main.ws", {volumes: ["wocker-redis-main:/data"]});
 
             await make().destroy(instance({storage: StorageType.VOLUME}));
             await make().destroy(instance({storage: StorageType.VOLUME, volume: "shared"}));
 
             expect(dockerService.rmVolume).toHaveBeenCalledTimes(1);
             expect(dockerService.rmVolume).toHaveBeenCalledWith("wocker-redis-main");
+            expect(await ctx.volumes()).toEqual(["shared"]);
         });
 
         it("does not touch an external instance, and refuses a name that could leave the data directory", async () => {
@@ -366,68 +458,39 @@ describe("RedisProvider", () => {
     });
 
     describe("connect", () => {
-        const tool = () => {
-            const exec = jest.fn<(params: any) => void>(),
-                  start = jest.fn<(params: any) => void>();
-
-            return {
-                exec,
-                start,
-                container: {
-                    exec: async (params: any) => {
-                        exec(params);
-
-                        return {
-                            start: async (options: any) => {
-                                start(options);
-
-                                return "stream";
-                            }
-                        };
-                    }
-                }
-            };
-        };
-
         it("opens redis-cli with the password in the environment", async () => {
-            const {container, exec, start} = tool();
-
-            dockerService.getContainer.mockResolvedValue(container);
+            await ctx.run("redis-main.ws");
 
             await make().connect(instance({password: "pw"}));
 
             expect(dockerService.getContainer).toHaveBeenCalledWith("redis-main.ws");
-            expect(exec).toHaveBeenCalledWith(expect.objectContaining({
+            expect(ctx.exec.calls[0].params).toEqual(expect.objectContaining({
                 Cmd: ["redis-cli"],
                 Env: ["REDISCLI_AUTH=pw"],
                 AttachStdin: true,
                 AttachStdout: true,
                 AttachStderr: true
             }));
-            expect(start).toHaveBeenCalledWith(expect.objectContaining({hijack: true, stdin: true}));
-            expect(dockerService.attachStream).toHaveBeenCalledWith("stream");
+            expect(ctx.exec.calls[0].start).toEqual(expect.objectContaining({hijack: true, stdin: true}));
+            expect(dockerService.attachStream).toHaveBeenCalledWith(expect.any(Duplex));
         });
 
         it("selects the database with -n", async () => {
-            const {container, exec} = tool();
-
-            dockerService.getContainer.mockResolvedValue(container);
+            await ctx.run("redis-main.ws");
 
             await make().connect(instance(), {database: "3"});
             await make().connect(instance(), {database: 0 as any});
 
-            expect(exec).toHaveBeenNthCalledWith(1, expect.objectContaining({Cmd: ["redis-cli", "-n", "3"], Env: []}));
-            expect(exec).toHaveBeenNthCalledWith(2, expect.objectContaining({Cmd: ["redis-cli", "-n", "0"]}));
+            expect(ctx.exec.calls[0].params).toEqual(expect.objectContaining({Cmd: ["redis-cli", "-n", "3"], Env: []}));
+            expect(ctx.exec.calls[1].params).toEqual(expect.objectContaining({Cmd: ["redis-cli", "-n", "0"]}));
         });
 
         it("refuses a database that is not a number", async () => {
-            const {container, exec} = tool();
-
-            dockerService.getContainer.mockResolvedValue(container);
+            await ctx.run("redis-main.ws");
 
             await expect(make().connect(instance(), {database: "shop"})).rejects.toThrow("a Redis database is a number");
             await expect(make().connect(instance(), {database: "-1"})).rejects.toThrow("a Redis database is a number");
-            expect(exec).not.toHaveBeenCalled();
+            expect(ctx.exec.calls).toHaveLength(0);
         });
 
         it("needs a started instance", async () => {

@@ -1,10 +1,11 @@
 import {describe, it, expect, jest, beforeEach, afterEach} from "@jest/globals";
-import {FileSystem, FileSystemDriver} from "@wocker/core";
 import {vol} from "memfs";
 import Path from "path";
+import {DbTestContext} from "../../test/DbTestContext";
 import {BackupService} from "./BackupService";
 
 jest.mock("@wocker/prompts", () => ({
+    ...jest.requireActual<object>("@wocker/prompts"),
     promptConfirm: jest.fn(),
     promptInput: jest.fn(),
     promptSelect: jest.fn()
@@ -18,14 +19,13 @@ const prompts = require("@wocker/prompts") as {
 
 
 describe("BackupService", () => {
-    let appDir: string;
+    let ctx: DbTestContext,
+        appDir: string;
 
     const provider = {type: "mariadb", legacyBackups: "plugins/mariadb/dump"} as any;
     const instance = (name = "main", providerType = "mariadb") => ({name, provider: providerType}) as any;
 
-    const make = () => {
-        return new BackupService(new FileSystem(appDir, vol as unknown as FileSystemDriver) as any, {fs: new FileSystem(Path.join(appDir, "plugins", "db"), vol as unknown as FileSystemDriver)} as any);
-    };
+    const make = () => ctx.get(BackupService);
 
     const legacy = (...parts: string[]) => Path.join(appDir, "plugins", "mariadb", "dump", ...parts);
     const backups = (...parts: string[]) => Path.join(appDir, "plugins", "db", "backups", ...parts);
@@ -35,12 +35,13 @@ describe("BackupService", () => {
         vol.writeFileSync(path, content);
     };
 
-    beforeEach(() => {
+    beforeEach(async () => {
         vol.reset();
         appDir = "/wocker";
 
         jest.resetAllMocks();
-        jest.spyOn(console, "info").mockImplementation(() => {});
+
+        ctx = await DbTestContext.build({dir: appDir});
     });
 
     afterEach(() => {

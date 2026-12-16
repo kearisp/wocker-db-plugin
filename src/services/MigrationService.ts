@@ -49,7 +49,6 @@ export class MigrationService {
 
         let migrated = 0;
 
-        // The names are shared by all the providers of the run: that is what makes a clash visible.
         const names = this.usedNames(),
               // On a dry run nothing is written, so the default the run would set is kept here.
               run: MigrationService.Run = {default: this.repository.getDefault()?.name};
@@ -138,7 +137,6 @@ export class MigrationService {
         lines.push(`${label} (${path})`);
 
         const fresh: DbInstance[] = [],
-              // The name of every instance of the old config that is in the new one, by the name it had
               known = new Map<string, string>();
 
         for(const instance of legacy.instances) {
@@ -237,11 +235,6 @@ export class MigrationService {
         return fresh.length;
     }
 
-    /**
-     * What to do with an instance whose name another instance has already: rename it or skip it.
-     * Returns the new name, or undefined when it is skipped. Nothing is asked on a dry run or without a terminal,
-     * where the instance is skipped.
-     */
     protected async resolveClash(
         provider: DbProviderContract,
         original: string,
@@ -366,7 +359,6 @@ export namespace MigrationService {
     };
 
     export type Run = {
-        /** The default instance, as it is in the config or as the run has set it so far */
         default?: string;
     };
 }

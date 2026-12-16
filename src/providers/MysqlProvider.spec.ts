@@ -1,64 +1,21 @@
 import {describe, it, expect, jest, beforeEach, afterEach} from "@jest/globals";
-import {FileSystem, FileSystemDriver, WriteStreamService} from "@wocker/core";
 import {vol} from "memfs";
 import Path from "path";
-import {Duplex, PassThrough} from "stream";
+import {DbTestContext} from "../../test/DbTestContext";
 import {MysqlProvider} from "./MysqlProvider";
 import {MysqlInstance} from "../makes/MysqlInstance";
-import {BackupService} from "../services/BackupService";
 import {DbProvider} from "../types/DbProvider";
 import {StorageType} from "../types/StorageType";
 
 
 describe("MysqlProvider", () => {
-    let dir: string,
+    let ctx: DbTestContext,
+        dockerService: DbTestContext["dockerService"],
+        dir: string,
         appDir: string,
         pluginDir: string;
 
-    const container = {
-        inspect: jest.fn<() => Promise<any>>(),
-        start: jest.fn<() => Promise<void>>()
-    };
-
-    const dockerService = {
-        pullImage: jest.fn<(tag: string) => Promise<void>>(),
-        removeContainer: jest.fn<(name: string) => Promise<void>>(),
-        getContainer: jest.fn<(name: string) => Promise<any>>(),
-        createContainer: jest.fn<(params: any) => Promise<any>>(),
-        hasVolume: jest.fn<(name: string) => Promise<boolean>>(),
-        createVolume: jest.fn<(name: string) => Promise<void>>(),
-        rmVolume: jest.fn<(name: string) => Promise<void>>()
-    };
-
-    let stdout: Buffer[],
-        stderr: Buffer[];
-
-    // A write stream service that keeps what is written to it
-    const output = (target: () => Buffer[]) => {
-        const stream = new PassThrough();
-
-        stream.on("data", (chunk: Buffer) => target().push(chunk));
-
-        return new WriteStreamService(stream as any);
-    };
-
-    const make = () => {
-        const appFs = new FileSystem(appDir, vol as unknown as FileSystemDriver),
-              backupService = new BackupService(appFs as any, {fs: new FileSystem(pluginDir, vol as unknown as FileSystemDriver)} as any);
-
-        return new MysqlProvider(
-            appFs as any,
-            dockerService as any,
-            backupService,
-            output(() => stdout) as any,
-            output(() => stderr) as any,
-            stdinService as any
-        );
-    };
-
-    const stdinService = {isTTY: false};
-
-    const text = (chunks: Buffer[]) => Buffer.concat(chunks).toString();
+    const make = () => ctx.get(MysqlProvider);
 
     const instance = (params: Partial<MysqlInstance.Params> = {}) => {
         return new MysqlInstance({
@@ -71,62 +28,7 @@ describe("MysqlProvider", () => {
         });
     };
 
-    /**
-     * A container that runs tools: it records what was run, answers with the given output, error and exit code,
-     * and keeps what was written to the stdin of the tool. stdout and stderr come apart, as demuxStream does it.
-     */
-    const toolContainer = (options: {output?: string; error?: string; exitCode?: number} = {}) => {
-        const execs: any[] = [],
-              stdin: Buffer[] = [];
-
-        return {
-            execs,
-            stdin,
-            modem: {
-                demuxStream: (stream: Duplex, stdout: NodeJS.WritableStream, stderr: NodeJS.WritableStream) => {
-                    stream.on("data", (chunk: Buffer) => stdout.write(chunk));
-
-                    if(options.error) {
-                        stderr.write(options.error);
-                    }
-                }
-            },
-            exec: async (params: any) => {
-                execs.push(params);
-
-                const stream = new Duplex({
-                    read() {},
-                    write(chunk, _encoding, callback) {
-                        stdin.push(Buffer.from(chunk));
-                        callback();
-                    },
-                    final(callback) {
-                        this.push(null);
-                        callback();
-                    }
-                });
-
-                return {
-                    start: async () => {
-                        if(!params.AttachStdin) {
-                            setImmediate(() => {
-                                if(options.output) {
-                                    stream.push(options.output);
-                                }
-
-                                stream.push(null);
-                            });
-                        }
-
-                        return stream;
-                    },
-                    inspect: async () => ({ExitCode: options.exitCode ?? 0})
-                };
-            }
-        };
-    };
-
-    beforeEach(() => {
+    beforeEach(async () => {
         vol.reset();
         dir = "/wocker";
         appDir = Path.join(dir, "app");
@@ -134,17 +36,10 @@ describe("MysqlProvider", () => {
 
         vol.mkdirSync(pluginDir, {recursive: true});
 
-        stdout = [];
-        stderr = [];
-        stdinService.isTTY = false;
-
         jest.resetAllMocks();
 
-        dockerService.getContainer.mockResolvedValue(null);
-        dockerService.hasVolume.mockResolvedValue(false);
-        dockerService.createContainer.mockResolvedValue(container);
-        container.inspect.mockResolvedValue({State: {Running: false}});
-        jest.spyOn(console, "info").mockImplementation(() => {});
+        ctx = await DbTestContext.build({dir: appDir});
+        dockerService = ctx.dockerService;
     });
 
     afterEach(() => {
@@ -193,7 +88,7 @@ describe("MysqlProvider", () => {
                 ports: undefined
             });
             expect(vol.existsSync(dataPath)).toBe(true);
-            expect(container.start).toHaveBeenCalledTimes(1);
+            expect(await ctx.status("mysql-main.ws")).toBe("running");
         });
 
         it("does not ask the image to create the root user as a regular one", async () => {
@@ -246,35 +141,37 @@ describe("MysqlProvider", () => {
         const backupFile = (...parts: string[]) => Path.join(pluginDir, "backups", "main", "shop", ...parts);
 
         it("lists the databases with the mysql client and without the password in the arguments", async () => {
-            const tool = toolContainer({output: "shop\ninformation_schema\nmysql\nperformance_schema\nsys\nblog\n"});
-
-            dockerService.getContainer.mockResolvedValue(tool);
+            await ctx.run("mysql-main.ws");
+            ctx.exec.for("mysql-main.ws").reply({stdout: "shop\ninformation_schema\nmysql\nperformance_schema\nsys\nblog\n"});
 
             expect(await make().databases(instance())).toEqual(["shop", "blog"]);
-            expect(tool.execs[0]).toEqual(expect.objectContaining({
+            expect(ctx.exec.calls[0].params).toEqual(expect.objectContaining({
                 Cmd: ["mysql", "-uroot", "--batch", "--skip-column-names", "-e", "SHOW DATABASES;"],
                 Env: ["MYSQL_PWD=root"]
             }));
-            expect(tool.execs[0].Tty).toBeUndefined();
+            expect(ctx.exec.calls[0].params.Tty).toBeUndefined();
         });
 
         it("keeps the databases whose names only look like the system ones", async () => {
-            dockerService.getContainer.mockResolvedValue(toolContainer({output: "app_schema\nMyDatabase\n"}));
+            await ctx.run("mysql-main.ws");
+            ctx.exec.for("mysql-main.ws").reply({stdout: "app_schema\nMyDatabase\n"});
 
             expect(await make().databases(instance())).toEqual(["app_schema", "MyDatabase"]);
         });
 
         it("keeps the warnings of the client out of the list", async () => {
-            dockerService.getContainer.mockResolvedValue(toolContainer({
-                output: "shop\n",
-                error: "mysql: [Warning] Using a password on the command line interface can be insecure.\n"
-            }));
+            await ctx.run("mysql-main.ws");
+            ctx.exec.for("mysql-main.ws").reply({
+                stdout: "shop\n",
+                stderr: "mysql: [Warning] Using a password on the command line interface can be insecure.\n"
+            });
 
             expect(await make().databases(instance())).toEqual(["shop"]);
         });
 
         it("fails with what the client said when it can't list the databases", async () => {
-            dockerService.getContainer.mockResolvedValue(toolContainer({exitCode: 1, error: "Access denied for user 'root'"}));
+            await ctx.run("mysql-main.ws");
+            ctx.exec.for("mysql-main.ws").reply({exitCode: 1, stderr: "Access denied for user 'root'"});
 
             await expect(make().databases(instance())).rejects.toThrow("Access denied for user 'root'");
         });
@@ -284,50 +181,50 @@ describe("MysqlProvider", () => {
         });
 
         it("needs the database when there is no terminal to ask for it", async () => {
-            dockerService.getContainer.mockResolvedValue(toolContainer());
+            await ctx.run("mysql-main.ws");
 
             await expect(make().dump(instance())).rejects.toThrow("Pass the database (--database)");
             await expect(make().backup(instance(), {filename: "a.sql"})).rejects.toThrow("Pass the database (--database)");
         });
 
         it("prints a dump without the messages of the tool and without a TTY", async () => {
-            const tool = toolContainer({output: "-- dump\n", error: "mysqldump: [Warning] something\n"});
-
-            dockerService.getContainer.mockResolvedValue(tool);
+            await ctx.run("mysql-main.ws");
+            ctx.exec.for("mysql-main.ws").reply({stdout: "-- dump\n", stderr: "mysqldump: [Warning] something\n"});
 
             await make().dump(instance(), {database: "shop"});
 
-            expect(tool.execs[0].Cmd).toEqual(["mysqldump", "-uroot", "shop", "--add-drop-table"]);
-            expect(tool.execs[0].Tty).toBeUndefined();
-            expect(text(stdout)).toBe("-- dump\n");
-            expect(text(stderr)).toBe("mysqldump: [Warning] something\n");
+            expect(ctx.exec.calls[0].params.Cmd).toEqual(["mysqldump", "-uroot", "shop", "--add-drop-table"]);
+            expect(ctx.exec.calls[0].params.Tty).toBeUndefined();
+            expect(ctx.stdout).toBe("-- dump\n");
+            expect(ctx.stderr).toBe("mysqldump: [Warning] something\n");
         });
 
         it("fails when the dump fails", async () => {
-            dockerService.getContainer.mockResolvedValue(toolContainer({exitCode: 2, error: "Unknown database"}));
+            await ctx.run("mysql-main.ws");
+            ctx.exec.for("mysql-main.ws").reply({exitCode: 2, stderr: "Unknown database"});
 
             await expect(make().dump(instance(), {database: "shop"})).rejects.toThrow("mysqldump failed with exit code 2");
         });
 
         it("backs up with mysqldump into the directory of this plugin, without the messages of the tool", async () => {
-            const tool = toolContainer({output: "-- dump\n", error: "mysqldump: [Warning] something\n"});
-
-            dockerService.getContainer.mockResolvedValue(tool);
+            await ctx.run("mysql-main.ws");
+            ctx.exec.for("mysql-main.ws").reply({stdout: "-- dump\n", stderr: "mysqldump: [Warning] something\n"});
 
             await make().backup(instance(), {database: "shop", filename: "a.sql"});
 
-            expect(tool.execs[0]).toEqual(expect.objectContaining({
+            expect(ctx.exec.calls[0].params).toEqual(expect.objectContaining({
                 Cmd: ["mysqldump", "-uroot", "shop", "--add-drop-table", "--hex-blob"],
                 Env: ["MYSQL_PWD=root"]
             }));
-            expect(tool.execs[0].Tty).toBeUndefined();
+            expect(ctx.exec.calls[0].params.Tty).toBeUndefined();
             expect(vol.readFileSync(backupFile("a.sql"), "utf8")).toBe("-- dump\n");
-            expect(text(stderr)).toBe("mysqldump: [Warning] something\n");
-            expect(console.info).toHaveBeenCalledWith("Backup created");
+            expect(ctx.stderr).toBe("mysqldump: [Warning] something\n");
+            expect(ctx.stdout).toContain("Backup created\n");
         });
 
         it("does not leave a broken file when the backup fails", async () => {
-            dockerService.getContainer.mockResolvedValue(toolContainer({output: "-- half", exitCode: 2}));
+            await ctx.run("mysql-main.ws");
+            ctx.exec.for("mysql-main.ws").reply({stdout: "-- half", exitCode: 2});
 
             await expect(make().backup(instance(), {database: "shop", filename: "a.sql"}))
                 .rejects.toThrow("Backup failed with exit code 2");
@@ -335,27 +232,26 @@ describe("MysqlProvider", () => {
         });
 
         it("feeds the backup to the client and waits for it to finish", async () => {
-            const tool = toolContainer();
-
             vol.mkdirSync(backupFile(), {recursive: true});
             vol.writeFileSync(backupFile("a.sql"), "CREATE TABLE x (id INT);\n");
-            dockerService.getContainer.mockResolvedValue(tool);
+            await ctx.run("mysql-main.ws");
 
             await make().restore(instance(), {database: "shop", filename: "a.sql"});
 
-            expect(tool.execs[0]).toEqual(expect.objectContaining({
+            expect(ctx.exec.calls[0].params).toEqual(expect.objectContaining({
                 Cmd: ["mysql", "-uroot", "shop"],
                 Env: ["MYSQL_PWD=root"],
                 AttachStdin: true
             }));
-            expect(Buffer.concat(tool.stdin).toString()).toBe("CREATE TABLE x (id INT);\n");
-            expect(console.info).toHaveBeenCalledWith("Restored");
+            expect(ctx.exec.calls[0].stdin.toString()).toBe("CREATE TABLE x (id INT);\n");
+            expect(ctx.stdout).toContain("Restored\n");
         });
 
         it("fails when the restore fails", async () => {
             vol.mkdirSync(backupFile(), {recursive: true});
             vol.writeFileSync(backupFile("a.sql"), "broken");
-            dockerService.getContainer.mockResolvedValue(toolContainer({exitCode: 1}));
+            await ctx.run("mysql-main.ws");
+            ctx.exec.for("mysql-main.ws").reply({exitCode: 1});
 
             await expect(make().restore(instance(), {database: "shop", filename: "a.sql"}))
                 .rejects.toThrow("Restore failed with exit code 1");

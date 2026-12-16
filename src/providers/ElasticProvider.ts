@@ -1,4 +1,10 @@
-import {DockerService, Injectable} from "@wocker/core";
+import {
+    DockerService,
+    Injectable,
+    Optional,
+    StdoutService,
+    WriteStreamService
+} from "@wocker/core";
 import {DbInstance} from "../makes/DbInstance";
 import {ElasticInstance} from "../makes/ElasticInstance";
 import {DbAdminTool} from "../types/DbAdminTool";
@@ -23,7 +29,9 @@ export class ElasticProvider extends DbProviderContract<ElasticInstance> {
     public readonly adminTool: DbAdminTool = DbAdminTool.KIBANA;
 
     public constructor(
-        protected readonly dockerService: DockerService
+        protected readonly dockerService: DockerService,
+        @Optional()
+        protected readonly stdoutService: StdoutService = new WriteStreamService(process.stdout)
     ) {
         super();
     }
@@ -62,7 +70,6 @@ export class ElasticProvider extends DbProviderContract<ElasticInstance> {
             throw new Error(`Only the built-in "${ELASTIC_USERNAME}" user can be set up here, --password is its password`);
         }
 
-        // Security is on when there is a password. The user is the built-in one, so it is not kept.
         const props: ElasticInstance.Params = {
             name,
             provider: this.type,
@@ -162,7 +169,7 @@ export class ElasticProvider extends DbProviderContract<ElasticInstance> {
         if(!Running) {
             await container.start();
 
-            console.info(`Started ${instance.name} at ${instance.containerName}`);
+            this.stdoutService.write(`Started ${instance.name} at ${instance.containerName}\n`);
         }
     }
 
@@ -178,7 +185,7 @@ export class ElasticProvider extends DbProviderContract<ElasticInstance> {
         await this.dockerService.removeContainer(instance.containerName);
 
         if(instance.volume !== instance.defaultVolume) {
-            console.info(`Deletion of custom volume "${instance.volume}" skipped.`);
+            this.stdoutService.write(`Deletion of custom volume "${instance.volume}" skipped.\n`);
             return;
         }
 

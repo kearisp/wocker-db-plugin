@@ -6,7 +6,9 @@ import {
     Optional,
     PluginConfigService,
     ReadStreamService,
-    StdinService
+    StdinService,
+    StdoutService,
+    WriteStreamService
 } from "@wocker/core";
 import {promptConfirm, promptInput} from "@wocker/prompts";
 import {DbAdminTool} from "../types/DbAdminTool";
@@ -38,6 +40,8 @@ export class PgAdminService extends DbAdminService {
         protected readonly pluginConfigService: PluginConfigService,
         protected readonly configService: DbConfigService,
         protected readonly adminServers: AdminServerService,
+        @Optional()
+        protected readonly stdoutService: StdoutService = new WriteStreamService(process.stdout),
         @Optional()
         protected readonly stdinService: StdinService = new ReadStreamService(process.stdin)
     ) {
@@ -80,7 +84,6 @@ export class PgAdminService extends DbAdminService {
             });
         }
 
-        // The login of pgAdmin is an email, and is kept under that name in the config.
         let email = params.login ?? current.email,
             password = params.password ?? current.password,
             skipPassword = params.skipPassword ?? current.skipPassword;
@@ -136,7 +139,7 @@ export class PgAdminService extends DbAdminService {
         }
 
         if(!email || !password) {
-            console.info("Can't start admin credentials missed");
+            this.stdoutService.write("Can't start admin credentials missed\n");
             return;
         }
 
@@ -228,14 +231,14 @@ export class PgAdminService extends DbAdminService {
             catch {}
         }
 
-        console.info(`Admin started at ${hostname}`);
+        this.stdoutService.write(`Admin started at ${hostname}\n`);
 
         if(!skipPassword) {
-            console.info(`Login: ${email}`);
-            console.info("Password: ****");
+            this.stdoutService.write(`Login: ${email}\n`);
+            this.stdoutService.write("Password: ****\n");
         }
         else {
-            console.info("Password skipped");
+            this.stdoutService.write("Password skipped\n");
         }
     }
 

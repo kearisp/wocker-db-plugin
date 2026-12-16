@@ -1,4 +1,12 @@
-import {AppFileSystemService, FileSystem, Injectable, PluginConfigService} from "@wocker/core";
+import {
+    AppFileSystemService,
+    FileSystem,
+    Injectable,
+    Optional,
+    PluginConfigService,
+    StdoutService,
+    WriteStreamService
+} from "@wocker/core";
 import {promptConfirm, promptSelect} from "@wocker/prompts";
 import Path from "path";
 import {DbInstance} from "../makes/DbInstance";
@@ -15,14 +23,15 @@ import {BACKUPS_DIR, BACKUP_SEGMENT_PATTERN} from "../env";
 export class BackupService {
     public constructor(
         protected readonly appFs: AppFileSystemService,
-        protected readonly pluginConfigService: PluginConfigService
+        protected readonly pluginConfigService: PluginConfigService,
+        @Optional()
+        protected readonly stdoutService: StdoutService = new WriteStreamService(process.stdout)
     ) {}
 
     public get fs(): FileSystem {
         return this.pluginConfigService.fs.cd(BACKUPS_DIR);
     }
 
-    /** Path relative to fs of the directory of an instance, of a database or of a backup file */
     public path(instance: DbInstance, database?: string, filename?: string): string {
         const valid = validateName(instance.name);
 
@@ -84,18 +93,13 @@ export class BackupService {
 
         this.fs.rm(path);
 
-        console.info(`File "${filename}" deleted`);
+        this.stdoutService.write(`File "${filename}" deleted\n`);
     }
 
-    /** Where the backups are kept, relative to the data dir */
     public target(): string {
         return Path.relative(this.appFs.path(), this.fs.path());
     }
 
-    /**
-     * Files that the old plugin of the provider left, relative to its backups directory.
-     * The files of the instances that stay behind (see renames) are not among them.
-     */
     public legacy(provider: DbProviderContract, renames: BackupService.Renames = new Map()): string[] {
         const dir = provider.legacyBackups;
 
@@ -109,10 +113,6 @@ export class BackupService {
             .sort();
     }
 
-    /**
-     * Moves the backups of the old plugin here. A file is never overwritten, a file that is already here stays
-     * where it is. A renamed instance gets its backups in the directory of its new name.
-     */
     public move(provider: DbProviderContract, renames: BackupService.Renames = new Map()): BackupService.MoveResult {
         const dir = provider.legacyBackups,
               result: BackupService.MoveResult = {moved: [], skipped: []};
@@ -142,7 +142,6 @@ export class BackupService {
         return result;
     }
 
-    /** Where a file of the old plugin goes, relative to fs, or null when its instance stays behind */
     protected destination(file: string, renames: BackupService.Renames): string | null {
         const [instance, ...rest] = file.split(Path.sep),
               name = renames.has(instance) ? renames.get(instance) : instance;
@@ -158,7 +157,6 @@ export class BackupService {
         return value;
     }
 
-    // Removes the directories that moving left empty, up to and including dir itself.
     protected prune(dir: string): void {
         if(!this.appFs.exists(dir)) {
             return;

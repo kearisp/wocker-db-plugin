@@ -1,52 +1,18 @@
 import {describe, it, expect, jest, beforeEach, afterEach} from "@jest/globals";
-import {
-    ApplicationContext,
-    Global,
-    Module,
-    FILE_SYSTEM_DRIVER_KEY,
-    PLUGIN_DIR_KEY,
-    WOCKER_DATA_DIR_KEY
-} from "@wocker/core";
-import {Test} from "@wocker/testing";
 import {vol} from "memfs";
 import Path from "path";
-import DbPlugin from "./index";
+import {DbTestContext} from "../test/DbTestContext";
 
-
-const dockerService = {
-    getContainer: jest.fn<(name: string) => Promise<any>>(),
-    listContainer: jest.fn<(params?: any) => Promise<any[]>>(),
-    removeContainer: jest.fn<(name: string) => Promise<void>>()
-};
-
-// Stands in for the docker and proxy modules of ws, which a plugin gets from the host.
-@Global()
-@Module({
-    providers: [
-        {
-            provide: "DOCKER_SERVICE",
-            useValue: dockerService
-        },
-        {
-            provide: "PROXY_SERVICE",
-            useValue: {
-                start: async () => undefined
-            }
-        }
-    ],
-    exports: ["DOCKER_SERVICE", "PROXY_SERVICE"]
-})
-class HostModule {}
 
 describe("DbPlugin", () => {
     let dir: string,
-        context: ApplicationContext;
+        ctx: DbTestContext;
 
     const configPath = () => Path.join(dir, "plugins", "db", "config.json");
 
     const readConfig = () => JSON.parse(vol.readFileSync(configPath(), "utf8").toString());
 
-    const ws = (args: string[]) => context.run(["node", "ws", ...args]);
+    const ws = (args: string[]) => ctx.cli(args);
 
     const writeLegacy = (config: unknown, plugin = "mariadb") => {
         vol.mkdirSync(Path.join(dir, "plugins", plugin), {recursive: true});
@@ -57,28 +23,7 @@ describe("DbPlugin", () => {
         vol.reset();
         dir = "/wocker";
 
-        dockerService.getContainer.mockResolvedValue(null);
-        dockerService.listContainer.mockResolvedValue([]);
-        jest.spyOn(console, "info").mockImplementation(() => {});
-
-        context = await Test
-            .createTestingModule({
-                imports: [
-                    HostModule,
-                    {
-                        module: DbPlugin,
-                        providers: [
-                            {
-                                provide: PLUGIN_DIR_KEY,
-                                useValue: Path.join(dir, "plugins", "db")
-                            }
-                        ]
-                    }
-                ]
-            })
-            .overrideProvider(FILE_SYSTEM_DRIVER_KEY).useValue(vol)
-            .overrideProvider(WOCKER_DATA_DIR_KEY).useValue(dir)
-            .build();
+        ctx = await DbTestContext.build({dir, asPlugin: true});
     });
 
     afterEach(() => {
@@ -180,7 +125,7 @@ describe("DbPlugin", () => {
         it("removes its container when it is disabled", async () => {
             await ws(["db:admin", "phpmyadmin", "--disable"]);
 
-            expect(dockerService.removeContainer).toHaveBeenCalledWith("phpmyadmin.workspace");
+            expect(ctx.dockerService.removeContainer).toHaveBeenCalledWith("phpmyadmin.workspace");
             expect(readAdmin().phpmyadmin.enabled).toBe(false);
         });
 
@@ -277,7 +222,7 @@ describe("DbPlugin", () => {
         });
 
         describe("redis", () => {
-            const dataDir = (name: string) => Path.join(dir, "plugins", "redis", name);
+            const dataDir = (name: string) => Path.join(dir, "db", "redis", name);
 
             it("migrates the old redis plugin together with the settings of Redis Commander", async () => {
                 writeLegacy({
@@ -309,53 +254,34 @@ describe("DbPlugin", () => {
                 expect(table).toContain("cache.example.com");
             });
 
-            it("creates an instance, and starts it with the data of the old plugin", async () => {
-                const container = {
-                    inspect: async () => ({State: {Running: false}}),
-                    start: jest.fn<() => Promise<void>>()
-                };
-
-                Object.assign(dockerService, {
-                    pullImage: jest.fn(),
-                    createContainer: jest.fn<(params: any) => Promise<any>>().mockResolvedValue(container)
-                });
-
+            it("creates an instance, and starts it with data in db/redis/<name>", async () => {
                 expect(await ws([
                     "db:create", "cache", "-p", "redis", "-s", "filesystem", "--container-port", "6380", "--password", "pw"
                 ])).toBe("Created Redis instance \"cache\"");
 
                 await ws(["db:start", "cache", "-p", "redis"]);
 
-                expect((dockerService as any).createContainer).toHaveBeenCalledWith(expect.objectContaining({
+                expect(ctx.dockerService.createContainer).toHaveBeenCalledWith(expect.objectContaining({
                     name: "redis-cache.ws",
                     volumes: [`${dataDir("cache")}:/data`],
                     cmd: ["redis-server", "--requirepass", "pw"],
                     ports: ["6380:6379"]
                 }));
-                expect(container.start).toHaveBeenCalledTimes(1);
+                expect(await ctx.status("redis-cache.ws")).toBe("running");
             });
 
             it("shows an external instance in Redis Commander as soon as it is created", async () => {
-                const container = {
-                    inspect: async () => ({State: {Running: false}}),
-                    start: jest.fn<() => Promise<void>>()
-                };
-
-                const createContainer = jest.fn<(params: any) => Promise<any>>().mockResolvedValue(container);
-
-                Object.assign(dockerService, {pullImage: jest.fn(), createContainer});
-
                 await ws(["db:admin", "redis-commander", "--enable", "--hostname", "commander.workspace"]);
 
-                expect(createContainer).not.toHaveBeenCalled();
+                expect(ctx.dockerService.createContainer).not.toHaveBeenCalled();
 
                 await ws(["db:create", "remote", "-p", "redis", "--host", "cache.example.com", "--port", "6380", "--password", "pw"]);
 
-                expect(createContainer).toHaveBeenCalledWith(expect.objectContaining({
+                expect(ctx.dockerService.createContainer).toHaveBeenCalledWith(expect.objectContaining({
                     name: "commander.workspace",
                     env: expect.objectContaining({REDIS_HOSTS: "remote:cache.example.com:6380:0:pw"})
                 }));
-                expect(container.start).toHaveBeenCalledTimes(1);
+                expect(await ctx.status("commander.workspace")).toBe("running");
             });
 
             it("changes the password with db:upgrade", async () => {
@@ -421,28 +347,19 @@ describe("DbPlugin", () => {
             });
 
             it("creates an instance, and starts it without a volume", async () => {
-                const container = {
-                    inspect: async () => ({State: {Running: false}}),
-                    start: jest.fn<() => Promise<void>>()
-                };
-
-                const createContainer = jest.fn<(params: any) => Promise<any>>().mockResolvedValue(container);
-
-                Object.assign(dockerService, {createContainer});
-
                 expect(await ws(["db:create", "cache", "-p", "memcached", "--container-port", "11212"]))
                     .toBe("Created Memcached instance \"cache\"");
 
                 await ws(["db:start", "cache", "-p", "memcached"]);
 
-                expect(createContainer).toHaveBeenCalledWith({
+                expect(ctx.dockerService.createContainer).toHaveBeenCalledWith({
                     name: "memcached-cache.ws",
                     image: "memcached:1.6-alpine",
                     labels: {"wocker.db.name": "cache", "wocker.db.provider": "memcached"},
                     restart: "always",
                     ports: ["11212:11211"]
                 });
-                expect(container.start).toHaveBeenCalledTimes(1);
+                expect(await ctx.status("memcached-cache.ws")).toBe("running");
                 expect(readConfig().instances[0].storage).toBeUndefined();
             });
 
@@ -515,35 +432,21 @@ describe("DbPlugin", () => {
             });
 
             it("creates an instance, and starts it with its two volumes", async () => {
-                const container = {
-                    inspect: async () => ({State: {Running: false}}),
-                    start: jest.fn<() => Promise<void>>()
-                };
-
-                const createContainer = jest.fn<(params: any) => Promise<any>>().mockResolvedValue(container),
-                      createVolume = jest.fn<(name: string) => Promise<void>>();
-
-                Object.assign(dockerService, {
-                    createContainer,
-                    createVolume,
-                    hasVolume: jest.fn<(name: string) => Promise<boolean>>().mockResolvedValue(false)
-                });
-
                 expect(await ws([
                     "db:create", "docs", "-p", "mongodb", "-u", "root", "--password", "pw", "--container-port", "27018"
                 ])).toBe("Created MongoDB instance \"docs\"");
 
                 await ws(["db:start", "docs", "-p", "mongodb"]);
 
-                expect(createVolume).toHaveBeenCalledWith("wocker-mongodb-docs");
-                expect(createVolume).toHaveBeenCalledWith("wocker-mongodb-config-docs");
-                expect(createContainer).toHaveBeenCalledWith(expect.objectContaining({
+                expect(ctx.dockerService.createVolume).toHaveBeenCalledWith("wocker-mongodb-docs");
+                expect(ctx.dockerService.createVolume).toHaveBeenCalledWith("wocker-mongodb-config-docs");
+                expect(ctx.dockerService.createContainer).toHaveBeenCalledWith(expect.objectContaining({
                     name: "mongodb-docs.ws",
                     env: {MONGO_INITDB_ROOT_USERNAME: "root", MONGO_INITDB_ROOT_PASSWORD: "pw"},
                     volumes: ["wocker-mongodb-config-docs:/data/configdb", "wocker-mongodb-docs:/data/db"],
                     ports: ["27018:27017"]
                 }));
-                expect(container.start).toHaveBeenCalledTimes(1);
+                expect(await ctx.status("mongodb-docs.ws")).toBe("running");
             });
 
             it("refuses what it does not have, instead of ignoring it", async () => {
@@ -574,52 +477,30 @@ describe("DbPlugin", () => {
             });
 
             it("creates an instance, and starts it in a volume", async () => {
-                const container = {
-                    inspect: async () => ({State: {Running: false}}),
-                    start: jest.fn<() => Promise<void>>()
-                };
-
-                const createContainer = jest.fn<(params: any) => Promise<any>>().mockResolvedValue(container);
-
-                Object.assign(dockerService, {
-                    createContainer,
-                    hasVolume: jest.fn<(name: string) => Promise<boolean>>().mockResolvedValue(false),
-                    createVolume: jest.fn<(name: string) => Promise<void>>()
-                });
-
                 expect(await ws([
                     "db:create", "search", "-p", "elastic", "--container-port", "9201", "--password", "pw"
                 ])).toBe("Created Elasticsearch instance \"search\"");
 
                 await ws(["db:start", "search", "-p", "elastic"]);
 
-                expect((dockerService as any).createVolume).toHaveBeenCalledWith("wocker-elastic-search");
-                expect(createContainer).toHaveBeenCalledWith(expect.objectContaining({
+                expect(ctx.dockerService.createVolume).toHaveBeenCalledWith("wocker-elastic-search");
+                expect(ctx.dockerService.createContainer).toHaveBeenCalledWith(expect.objectContaining({
                     name: "elastic-search.ws",
                     volumes: ["wocker-elastic-search:/usr/share/elasticsearch/data"],
                     ports: ["9201:9200"],
                     env: expect.objectContaining({ELASTIC_PASSWORD: "pw", "xpack.security.enabled": "true"})
                 }));
-                expect(container.start).toHaveBeenCalledTimes(1);
+                expect(await ctx.status("elastic-search.ws")).toBe("running");
             });
 
             it("shows an external instance in Kibana as soon as it is created, and gives every instance its own Kibana", async () => {
-                const container = {
-                    inspect: async () => ({State: {Running: false}}),
-                    start: jest.fn<() => Promise<void>>()
-                };
-
-                const createContainer = jest.fn<(params: any) => Promise<any>>().mockResolvedValue(container);
-
-                Object.assign(dockerService, {pullImage: jest.fn(), createContainer});
-
                 await ws(["db:admin", "kibana", "--enable", "--hostname", "k-{name}.workspace"]);
 
-                expect(createContainer).not.toHaveBeenCalled();
+                expect(ctx.dockerService.createContainer).not.toHaveBeenCalled();
 
                 await ws(["db:create", "remote", "-p", "elastic", "--host", "es.example.com", "--port", "9201"]);
 
-                expect(createContainer).toHaveBeenCalledWith(expect.objectContaining({
+                expect(ctx.dockerService.createContainer).toHaveBeenCalledWith(expect.objectContaining({
                     name: "k-remote.workspace",
                     image: "docker.elastic.co/kibana/kibana:8.15.3",
                     env: expect.objectContaining({ELASTICSEARCH_HOSTS: "http://es.example.com:9201"})
@@ -627,26 +508,17 @@ describe("DbPlugin", () => {
 
                 await ws(["db:create", "other", "-p", "elastic", "--host", "other.example.com"]);
 
-                expect(createContainer.mock.calls.map(([params]) => params.name).slice(-2)).toEqual([
+                expect(ctx.dockerService.createContainer.mock.calls.map(([params]) => params.name).slice(-2)).toEqual([
                     "k-remote.workspace",
                     "k-other.workspace"
                 ]);
             });
 
             it("shows an external instance in mongo-express as soon as it is created", async () => {
-                const container = {
-                    inspect: async () => ({State: {Running: false}}),
-                    start: jest.fn<() => Promise<void>>()
-                };
-
-                const createContainer = jest.fn<(params: any) => Promise<any>>().mockResolvedValue(container);
-
-                Object.assign(dockerService, {pullImage: jest.fn(), createContainer});
-
                 await ws(["db:admin", "mongo-express", "--enable"]);
                 await ws(["db:create", "remote", "-p", "mongodb", "--host", "mongo.example.com", "-u", "root", "--password", "pw"]);
 
-                expect(createContainer).toHaveBeenCalledWith(expect.objectContaining({
+                expect(ctx.dockerService.createContainer).toHaveBeenCalledWith(expect.objectContaining({
                     name: "mongo-express-remote.workspace",
                     image: "mongo-express:latest",
                     env: expect.objectContaining({ME_CONFIG_MONGODB_URL: "mongodb://root:pw@mongo.example.com:27017"})

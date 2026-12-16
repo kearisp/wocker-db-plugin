@@ -52,10 +52,7 @@ export class KibanaService extends SingleServerAdminService {
             : `it did not take the password of "${KIBANA_USERNAME}" in time. Try again once it is up`;
     }
 
-    /**
-     * Elasticsearch takes a while to start, so the request is repeated until it is accepted.
-     * The values are passed in the environment of the command, so nothing needs escaping.
-     */
+    // The values are passed in the environment of the command, so nothing needs escaping.
     protected async setupUser(server: DbProviderContract.AdminServer): Promise<boolean> {
         const container = await this.dockerService.getContainer(server.container as string);
 
@@ -63,7 +60,7 @@ export class KibanaService extends SingleServerAdminService {
             return false;
         }
 
-        console.info(`Waiting for "${server.name}" to set up the user of Kibana...`);
+        this.stdoutService.write(`Waiting for "${server.name}" to set up the user of Kibana...\n`);
 
         const exec = await container.exec({
             Cmd: [

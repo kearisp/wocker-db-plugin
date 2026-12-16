@@ -7,7 +7,6 @@ import {StorageType} from "./StorageType";
 
 export abstract class DbProviderContract<I extends DbInstance = DbInstance> {
     public abstract readonly type: DbProvider;
-    /** Name of the old single-database plugin whose config this provider can migrate, if there was one */
     public readonly legacyPlugin?: string;
     public readonly adminTool?: DbAdminTool;
     /** Where the old plugin kept its backups, relative to the data dir. Laid out as <instance>/... */
@@ -22,7 +21,6 @@ export abstract class DbProviderContract<I extends DbInstance = DbInstance> {
     public abstract destroy(instance: I): Promise<void>;
     public abstract connect(instance: I, options?: DbProviderContract.ConnectOptions): Promise<void>;
 
-    /** Turns the config of the old plugin into instances of this provider, without touching the old config */
     public fromLegacy(_config: unknown): DbProviderContract.Legacy {
         return this.unsupported("migration from an old plugin");
     }
@@ -47,7 +45,6 @@ export abstract class DbProviderContract<I extends DbInstance = DbInstance> {
         return this.unsupported("restore");
     }
 
-    /** How the admin tool connects to the instance. Only called when adminTool is set */
     public adminServer(_instance: I): DbProviderContract.AdminServer {
         return this.unsupported("an admin tool");
     }
@@ -120,9 +117,7 @@ export namespace DbProviderContract {
 
     export type Legacy = {
         instances: DbInstance[];
-        /** The default instance of the old plugin, when it is one of the instances */
         default?: string;
-        /** Settings of the admin tool of the old plugin, when its config had them */
         admin?: DbConfig.AdminSettings;
     };
 }

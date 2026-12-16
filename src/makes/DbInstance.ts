@@ -71,10 +71,6 @@ export abstract class DbInstance {
         this._containerName = containerName;
     }
 
-    /**
-     * The directory of the data of an instance on the filesystem, in the directory of its provider.
-     * The volume setting names it, as it names the Docker volume for the volume storage.
-     */
     public get dataDir(): string {
         return this._volume || this.name;
     }
@@ -152,7 +148,6 @@ export abstract class DbInstance {
 export namespace DbInstance {
     export type Params = {
         name: string;
-        /** Only when it is not the one the instance would get from its name */
         containerName?: string;
         provider: DbProvider;
         host?: string;
