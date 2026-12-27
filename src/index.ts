@@ -1,4 +1,4 @@
-import {Plugin, PluginConfigService} from "@wocker/core";
+import {Plugin, PluginConfigService, OnPluginUninstall} from "@wocker/core";
 import {DbController} from "./controllers/DbController";
 import {ElasticProvider} from "./providers/ElasticProvider";
 import {MariadbProvider} from "./providers/MariadbProvider";
@@ -52,4 +52,12 @@ import {RedisCommanderService} from "./services/RedisCommanderService";
         DbService
     ]
 })
-export default class DbPlugin {}
+export default class DbPlugin implements OnPluginUninstall {
+    public constructor(
+        protected readonly dbService: DbService
+    ) {}
+
+    public async onPluginUninstall(): Promise<void> {
+        await this.dbService.uninstall();
+    }
+}

@@ -1,7 +1,10 @@
 import {
     Injectable,
     ProxyService,
-    DockerService
+    DockerService,
+    Optional,
+    StdoutService,
+    WriteStreamService
 } from "@wocker/core";
 import {promptInput} from "@wocker/prompts";
 import Crypto from "crypto";
@@ -33,7 +36,9 @@ export abstract class SingleServerAdminService extends DbAdminService {
         protected readonly dockerService: DockerService,
         protected readonly proxyService: ProxyService,
         protected readonly configService: DbConfigService,
-        protected readonly adminServers: AdminServerService
+        protected readonly adminServers: AdminServerService,
+        @Optional()
+        protected readonly stdoutService: StdoutService = new WriteStreamService(process.stdout)
     ) {
         super();
     }
@@ -108,7 +113,7 @@ export abstract class SingleServerAdminService extends DbAdminService {
             const reason = this.unusable(server);
 
             if(reason) {
-                console.info(`${this.title} can't show "${server.name}": ${reason}`);
+                this.stdoutService.write(`${this.title} can't show "${server.name}": ${reason}\n`);
             }
 
             return !reason;
@@ -118,9 +123,9 @@ export abstract class SingleServerAdminService extends DbAdminService {
               targets = perInstance ? usable : usable.slice(0, 1);
 
         if(targets.length < usable.length) {
-            console.info(
+            this.stdoutService.write(
                 `${this.title} shows "${targets[0].name}" only: the hostname has no ${ADMIN_NAME_PLACEHOLDER}, so there is one container. `
-                + `Not shown: ${usable.slice(1).map((server) => server.name).join(", ")}`
+                + `Not shown: ${usable.slice(1).map((server) => server.name).join(", ")}\n`
             );
         }
 
@@ -150,7 +155,7 @@ export abstract class SingleServerAdminService extends DbAdminService {
             const reason = await this.prepare(server);
 
             if(reason) {
-                console.info(`${this.title} is not started for "${server.name}": ${reason}`);
+                this.stdoutService.write(`${this.title} is not started for "${server.name}": ${reason}\n`);
                 continue;
             }
 
@@ -184,7 +189,7 @@ export abstract class SingleServerAdminService extends DbAdminService {
 
                 started = true;
 
-                console.info(`${this.title} started at http://${name}`);
+                this.stdoutService.write(`${this.title} started at http://${name}\n`);
             }
         }
 
@@ -197,10 +202,6 @@ export abstract class SingleServerAdminService extends DbAdminService {
         await this.removeContainers();
     }
 
-    /**
-     * Removes the containers of this tool, however many there are and whatever hostnames they have, except the ones
-     * that are running and were made from what the hash says for their name. Returns the names of those.
-     */
     protected async removeContainers(keep: Map<string, string> = new Map()): Promise<Set<string>> {
         const containers = await this.dockerService.listContainer({
             all: true,

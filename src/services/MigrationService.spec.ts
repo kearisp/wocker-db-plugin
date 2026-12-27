@@ -1,23 +1,16 @@
 import {describe, it, expect, jest, beforeEach, afterEach} from "@jest/globals";
-import {FileSystem, FileSystemDriver} from "@wocker/core";
+import {StdinService} from "@wocker/core";
 import {vol} from "memfs";
 import Path from "path";
+import {DbTestContext} from "../../test/DbTestContext";
 import {MigrationService} from "./MigrationService";
-import {BackupService} from "./BackupService";
 import {DbConfigService} from "./DbConfigService";
-import {DbProviderRegistry} from "./DbProviderRegistry";
 import {MariadbInstance} from "../makes/MariadbInstance";
-import {ElasticProvider} from "../providers/ElasticProvider";
-import {MariadbProvider} from "../providers/MariadbProvider";
-import {MemcachedProvider} from "../providers/MemcachedProvider";
-import {MongodbProvider} from "../providers/MongodbProvider";
-import {MysqlProvider} from "../providers/MysqlProvider";
-import {PgsqlProvider} from "../providers/PgsqlProvider";
-import {RedisProvider} from "../providers/RedisProvider";
 import {DbInstanceRepository} from "../repositories/DbInstanceRepository";
 import {DbProvider} from "../types/DbProvider";
 
 jest.mock("@wocker/prompts", () => ({
+    ...jest.requireActual<object>("@wocker/prompts"),
     promptConfirm: jest.fn(),
     promptInput: jest.fn(),
     promptSelect: jest.fn()
@@ -51,26 +44,17 @@ describe("MigrationService", () => {
 
     const readNew = () => JSON.parse(vol.readFileSync(newPath(), "utf8").toString());
 
-    const make = () => {
-        const appFs = new FileSystem(appDir, vol as unknown as FileSystemDriver),
-              pluginConfigService = {fs: appFs.cd("plugins/db")} as any,
-              configService = new DbConfigService(pluginConfigService),
-              backupService = new BackupService(appFs as any, pluginConfigService),
-              registry = new DbProviderRegistry(
-                  new MariadbProvider(appFs as any, {} as any, backupService),
-                  new MysqlProvider(appFs as any, {} as any, backupService),
-                  new PgsqlProvider(appFs as any, {} as any, backupService),
-                  new RedisProvider(appFs as any, {} as any),
-                  new ElasticProvider({} as any),
-                  new MemcachedProvider({} as any),
-                  new MongodbProvider({} as any, backupService)
-              ),
-              repository = new DbInstanceRepository(configService, registry);
+    // A context of its own every time: it reads what is in the files, as a new process would.
+    const make = async () => {
+        const ctx = await DbTestContext.build({
+            dir: appDir,
+            overrides: [[StdinService, stdinService]]
+        });
 
         return {
-            repository,
-            configService,
-            service: new MigrationService(appFs as any, configService, repository, registry, backupService, stdinService as any)
+            repository: ctx.get(DbInstanceRepository),
+            configService: ctx.get(DbConfigService),
+            service: ctx.get(MigrationService)
         };
     };
 
@@ -133,7 +117,7 @@ describe("MigrationService", () => {
         it("copies the config of the old plugin into the config of this one", async () => {
             writeLegacy(legacyConfig());
 
-            const report = await make().service.migrate();
+            const report = await (await make()).service.migrate();
 
             expect(readNew()).toEqual({
                 default: "main",
@@ -183,7 +167,7 @@ describe("MigrationService", () => {
         it("keeps the container, volume and data names of the migrated instances", async () => {
             writeLegacy(legacyConfig());
 
-            const {service, repository} = make();
+            const {service, repository} = await make();
 
             await service.migrate();
 
@@ -204,7 +188,7 @@ describe("MigrationService", () => {
                 ]
             });
 
-            const {service, repository} = make();
+            const {service, repository} = await make();
 
             await service.migrate();
 
@@ -216,7 +200,7 @@ describe("MigrationService", () => {
         it("keeps the hostname of the old admin container, so no second one is started", async () => {
             writeLegacy({admin: {enabled: true}, services: [{name: "main"}]});
 
-            await make().service.migrate();
+            await (await make()).service.migrate();
 
             expect(readNew().admin.phpmyadmin).toEqual({enabled: true, hostname: "dbadmin-mariadb.workspace"});
         });
@@ -224,7 +208,7 @@ describe("MigrationService", () => {
         it("does not invent admin settings the old config did not have", async () => {
             writeLegacy({services: [{name: "main"}]});
 
-            await make().service.migrate();
+            await (await make()).service.migrate();
 
             expect(readNew().admin).toBeUndefined();
         });
@@ -238,7 +222,7 @@ describe("MigrationService", () => {
 
             const before = vol.readFileSync(legacyPath(), "utf8");
 
-            await make().service.migrate();
+            await (await make()).service.migrate();
 
             expect(vol.readFileSync(legacyPath(), "utf8")).toBe(before);
             expect(vol.readFileSync(Path.join(dataDir, "ibdata1"), "utf8")).toBe("data");
@@ -247,10 +231,10 @@ describe("MigrationService", () => {
         it("is safe to run twice", async () => {
             writeLegacy(legacyConfig());
 
-            await make().service.migrate();
+            await (await make()).service.migrate();
 
             const first = vol.readFileSync(newPath(), "utf8"),
-                  report = await make().service.migrate();
+                  report = await (await make()).service.migrate();
 
             expect(vol.readFileSync(newPath(), "utf8")).toBe(first);
             expect(report).toContain("= main: already migrated");
@@ -260,12 +244,12 @@ describe("MigrationService", () => {
         it("does not overwrite an instance that already exists", async () => {
             writeLegacy(legacyConfig());
 
-            const {service, repository} = make();
+            const {service, repository} = await make();
 
             await service.migrate();
             repository.save(Object.assign(repository.get("main")!, {containerPort: 4000}));
 
-            await make().service.migrate();
+            await (await make()).service.migrate();
 
             expect(readNew().instances.find((i: any) => i.name === "main").containerPort).toBe(4000);
         });
@@ -273,7 +257,7 @@ describe("MigrationService", () => {
         it("writes nothing on a dry run", async () => {
             writeLegacy(legacyConfig());
 
-            const report = await make().service.migrate({dryRun: true});
+            const report = await (await make()).service.migrate({dryRun: true});
 
             expect(vol.existsSync(newPath())).toBe(false);
             expect(report).toContain("+ main");
@@ -283,7 +267,7 @@ describe("MigrationService", () => {
         it("keeps the default, the admin settings and the instances that already exist in the new config", async () => {
             writeLegacy(legacyConfig());
 
-            const {repository, configService} = make();
+            const {repository, configService} = await make();
 
             repository.save(new MariadbInstance({
                 name: "remote",
@@ -293,7 +277,7 @@ describe("MigrationService", () => {
             configService.config.setAdmin("phpmyadmin" as any, {enabled: false, hostname: "mine.workspace"});
             configService.config.save();
 
-            const report = await make().service.migrate(),
+            const report = await (await make()).service.migrate(),
                   config = readNew();
 
             expect(config.default).toBe("remote");
@@ -311,19 +295,19 @@ describe("MigrationService", () => {
                 JSON.stringify({default: "pg", services: [{name: "pg", user: "app", password: "pw"}]})
             );
 
-            const dry = await make().service.migrate({dryRun: true});
+            const dry = await (await make()).service.migrate({dryRun: true});
 
             expect(dry).toContain("  default: main\n");
             expect(dry).toContain("default: pg was the default of the old plugin, the default instance stays main");
 
-            const report = await make().service.migrate();
+            const report = await (await make()).service.migrate();
 
             expect(report).toContain("default: pg was the default of the old plugin, the default instance stays main");
             expect(readNew().default).toBe("main");
         });
 
         it("reports that there is nothing to migrate", async () => {
-            const report = await make().service.migrate();
+            const report = await (await make()).service.migrate();
 
             expect(report).toContain("no config of the \"mariadb\" plugin found");
             expect(vol.existsSync(newPath())).toBe(false);
@@ -332,7 +316,7 @@ describe("MigrationService", () => {
         it("does not touch the config for an old plugin without services", async () => {
             writeLegacy({});
 
-            const report = await make().service.migrate();
+            const report = await (await make()).service.migrate();
 
             expect(vol.existsSync(newPath())).toBe(false);
             expect(report).toContain("Migrated 0 instances");
@@ -344,7 +328,7 @@ describe("MigrationService", () => {
                 services: [{name: "bad/name"}, {name: "good"}]
             });
 
-            const report = await make().service.migrate();
+            const report = await (await make()).service.migrate();
 
             expect(report).toContain("! bad/name: skipped");
             expect(readNew().instances.map((i: any) => i.name)).toEqual(["good"]);
@@ -354,7 +338,7 @@ describe("MigrationService", () => {
         it("migrates a name that the old plugin accepted and that is safe", async () => {
             writeLegacy({services: [{name: "_test"}]});
 
-            await make().service.migrate();
+            await (await make()).service.migrate();
 
             expect(readNew().instances.map((i: any) => i.name)).toEqual(["_test"]);
         });
@@ -363,7 +347,7 @@ describe("MigrationService", () => {
             vol.mkdirSync(Path.dirname(legacyPath()), {recursive: true});
             vol.writeFileSync(legacyPath(), "{ not json");
 
-            await expect(make().service.migrate()).rejects.toThrow("can't read plugins/mariadb/config.json");
+            await expect((await make()).service.migrate()).rejects.toThrow("can't read plugins/mariadb/config.json");
             expect(vol.existsSync(newPath())).toBe(false);
         });
     });
@@ -387,7 +371,6 @@ describe("MigrationService", () => {
             prompts.promptInput.mockResolvedValue(name);
         };
 
-        // provider:name:container of every instance in the config
         const instances = (repository: DbInstanceRepository) => repository.list().map((instance) => {
             return `${instance.provider}:${instance.name}:${instance.containerName}`;
         });
@@ -398,7 +381,7 @@ describe("MigrationService", () => {
 
         describe("when the user renames the instance", () => {
             it("saves it under the new name, with the container and the volume it had written down", async () => {
-                const {service, repository} = make();
+                const {service, repository} = await make();
 
                 answer("rename", "pg-default");
 
@@ -430,7 +413,7 @@ describe("MigrationService", () => {
                 );
                 answer("rename", "pg-default");
 
-                await withTerminal(true, () => make().service.migrate());
+                await withTerminal(true, async () => (await make()).service.migrate());
 
                 expect(readNew().instances[1]).toEqual({
                     name: "pg-default",
@@ -451,7 +434,7 @@ describe("MigrationService", () => {
                 );
                 answer("rename", "pg-default");
 
-                await withTerminal(true, () => make().service.migrate());
+                await withTerminal(true, async () => (await make()).service.migrate());
 
                 expect(readNew().instances[1].volume).toBe("default");
             });
@@ -463,9 +446,8 @@ describe("MigrationService", () => {
                 );
                 answer("rename", "mongo-default");
 
-                const {service} = make();
+                const {service} = await make();
 
-                // MariaDB has the name by then
                 await service.migrate({provider: "mariadb"});
                 await withTerminal(true, () => service.migrate({provider: "mongodb"}));
 
@@ -483,7 +465,7 @@ describe("MigrationService", () => {
             });
 
             it("leaves the other instance alone, with nothing written down", async () => {
-                const {service, repository} = make();
+                const {service, repository} = await make();
 
                 answer("rename", "pg-default");
 
@@ -497,7 +479,7 @@ describe("MigrationService", () => {
             });
 
             it("keeps the default of the first provider and names the other one by its new name", async () => {
-                const {service, repository} = make();
+                const {service, repository} = await make();
 
                 answer("rename", "pg-default");
 
@@ -509,7 +491,7 @@ describe("MigrationService", () => {
             });
 
             it("makes the default of a later provider the default one when there was none", async () => {
-                const {service, repository} = make();
+                const {service, repository} = await make();
 
                 writeLegacy({services: [{name: "default"}]});
                 answer("rename", "pg-default");
@@ -524,7 +506,7 @@ describe("MigrationService", () => {
                 await withTerminal(true, async () => {
                     answer("rename", "pg-default");
 
-                    await make().service.migrate({moveBackups: true});
+                    await (await make()).service.migrate({moveBackups: true});
                 });
 
                 expect(vol.readFileSync(newBackup("default", "shop", "maria.sql"), "utf8")).toBe("maria");
@@ -536,7 +518,7 @@ describe("MigrationService", () => {
             it("suggests a name that is free, and offers to skip", async () => {
                 answer("rename", "pg-default");
 
-                await withTerminal(true, () => make().service.migrate());
+                await withTerminal(true, async () => (await make()).service.migrate());
 
                 expect(prompts.promptSelect).toHaveBeenCalledWith(expect.objectContaining({
                     message: "PostgreSQL instance \"default\": the name is used by an instance of MariaDB. What to do?",
@@ -553,7 +535,7 @@ describe("MigrationService", () => {
                 writeLegacy({services: [{name: "default"}, {name: "pgsql-default"}]});
                 answer("rename", "other");
 
-                await withTerminal(true, () => make().service.migrate());
+                await withTerminal(true, async () => (await make()).service.migrate());
 
                 expect(prompts.promptInput.mock.calls[0][0].default).toBeUndefined();
             });
@@ -561,7 +543,7 @@ describe("MigrationService", () => {
             it("refuses a new name that is taken or invalid, and accepts a free one", async () => {
                 answer("rename", "pg-default");
 
-                await withTerminal(true, () => make().service.migrate());
+                await withTerminal(true, async () => (await make()).service.migrate());
 
                 const {validate} = prompts.promptInput.mock.calls[0][0];
 
@@ -576,7 +558,7 @@ describe("MigrationService", () => {
 
         describe("when the user skips the instance", () => {
             it("does not migrate it and leaves its backups where they are", async () => {
-                const {service, repository} = make();
+                const {service, repository} = await make();
 
                 answer("skip");
 
@@ -592,7 +574,7 @@ describe("MigrationService", () => {
             });
 
             it("asks again on the next run", async () => {
-                const {service} = make();
+                const {service} = await make();
 
                 answer("skip");
                 await withTerminal(true, () => service.migrate());
@@ -607,7 +589,7 @@ describe("MigrationService", () => {
 
         describe("without a terminal", () => {
             it("skips the instance, says why, and does not touch its backups", async () => {
-                const {service, repository} = make();
+                const {service, repository} = await make();
 
                 const report = await withTerminal(false, () => service.migrate({moveBackups: true}));
 
@@ -621,7 +603,7 @@ describe("MigrationService", () => {
 
         describe("on a dry run", () => {
             it("asks nothing, writes nothing and tells what it would ask", async () => {
-                const report = await withTerminal(true, () => make().service.migrate({dryRun: true, moveBackups: true}));
+                const report = await withTerminal(true, async () => (await make()).service.migrate({dryRun: true, moveBackups: true}));
 
                 expect(report).toContain("? default: the name is used by an instance of MariaDB, it would ask for another name or whether to skip it");
                 expect(report).toContain("Dry run: 1 instances would be migrated");
@@ -633,7 +615,7 @@ describe("MigrationService", () => {
 
         describe("on the next run", () => {
             it("recognizes the renamed instance and does not migrate it a second time", async () => {
-                const {service, repository} = make();
+                const {service, repository} = await make();
 
                 answer("rename", "pg-default");
                 await withTerminal(true, () => service.migrate());
@@ -648,7 +630,7 @@ describe("MigrationService", () => {
             });
 
             it("still sends the backups that were left to the new name", async () => {
-                const {service} = make();
+                const {service} = await make();
 
                 answer("rename", "pg-default");
                 await withTerminal(true, () => service.migrate());
@@ -664,7 +646,7 @@ describe("MigrationService", () => {
 
         describe("when the other provider is migrated before or alone", () => {
             it("finds the clash with an instance that is already in the config", async () => {
-                const {service, repository} = make();
+                const {service, repository} = await make();
 
                 await service.migrate({provider: "mariadb"});
 
@@ -675,7 +657,7 @@ describe("MigrationService", () => {
             });
 
             it("lets the one that comes first keep the name, whatever the order of the old plugins", async () => {
-                const {service, repository} = make();
+                const {service, repository} = await make();
 
                 // Nothing has the name yet, so PostgreSQL gets it without being asked.
                 await withTerminal(true, () => service.migrate({provider: "pgsql"}));
@@ -697,7 +679,7 @@ describe("MigrationService", () => {
                 JSON.stringify({services: [{name: "pg", user: "app", password: "pw"}]})
             );
 
-            const report = await withTerminal(true, () => make().service.migrate({moveBackups: true}));
+            const report = await withTerminal(true, async () => (await make()).service.migrate({moveBackups: true}));
 
             expect(prompts.promptSelect).not.toHaveBeenCalled();
             expect(report).toContain("Migrated 2 instances");
@@ -715,14 +697,14 @@ describe("MigrationService", () => {
         });
 
         it("migrates all of them without the option", async () => {
-            const report = await make().service.migrate();
+            const report = await (await make()).service.migrate();
 
             expect(report).toContain("Migrated 4 instances");
             expect(readNew().instances.map((i: any) => i.provider).sort()).toEqual(["mariadb", "mariadb", "mariadb", "redis"]);
         });
 
         it("migrates the one that was asked for and leaves the others alone", async () => {
-            const report = await make().service.migrate({provider: "redis"});
+            const report = await (await make()).service.migrate({provider: "redis"});
 
             expect(report).toContain("Redis (plugins/redis/config.json)");
             expect(report).not.toContain("MariaDB");
@@ -732,7 +714,7 @@ describe("MigrationService", () => {
         });
 
         it("can migrate the rest later", async () => {
-            const {service} = make();
+            const {service} = await make();
 
             await service.migrate({provider: "redis"});
             const report = await service.migrate({provider: "mariadb"});
@@ -742,14 +724,14 @@ describe("MigrationService", () => {
         });
 
         it("writes nothing on a dry run", async () => {
-            const report = await make().service.migrate({provider: "redis", dryRun: true});
+            const report = await (await make()).service.migrate({provider: "redis", dryRun: true});
 
             expect(report).toContain("Dry run: 1 instances would be migrated");
             expect(vol.existsSync(newPath())).toBe(false);
         });
 
         it("says there is nothing to migrate when its old plugin has no config", async () => {
-            const report = await make().service.migrate({provider: "pgsql"});
+            const report = await (await make()).service.migrate({provider: "pgsql"});
 
             expect(report).toContain("PostgreSQL: no config of the \"pgsql\" plugin found");
             expect(report).toContain("Migrated 0 instances");
@@ -759,7 +741,7 @@ describe("MigrationService", () => {
         it("moves the backups of that provider only", async () => {
             writeFile(oldBackup("main", "shop", "a.sql"));
 
-            const report = await make().service.migrate({provider: "redis", moveBackups: true});
+            const report = await (await make()).service.migrate({provider: "redis", moveBackups: true});
 
             expect(report).not.toContain("backups");
             expect(vol.existsSync(oldBackup("main", "shop", "a.sql"))).toBe(true);
@@ -769,20 +751,20 @@ describe("MigrationService", () => {
         it("moves the backups of the provider that was asked for", async () => {
             writeFile(oldBackup("main", "shop", "a.sql"));
 
-            await make().service.migrate({provider: "mariadb", moveBackups: true});
+            await (await make()).service.migrate({provider: "mariadb", moveBackups: true});
 
             expect(vol.existsSync(newBackup("main", "shop", "a.sql"))).toBe(true);
         });
 
         it("refuses a provider that does not exist", async () => {
-            await expect(make().service.migrate({provider: "oracle"})).rejects.toThrow("Database provider \"oracle\" not found");
+            await expect((await make()).service.migrate({provider: "oracle"})).rejects.toThrow("Database provider \"oracle\" not found");
             expect(vol.existsSync(newPath())).toBe(false);
         });
 
         it("refuses a provider that has no old plugin, and names the ones that have", async () => {
-            await expect(make().service.migrate({provider: "mysql"}))
+            await expect((await make()).service.migrate({provider: "mysql"}))
                 .rejects.toThrow("Provider \"mysql\" has no old plugin to migrate. Pass one of: mariadb, pgsql, redis, memcached, mongodb");
-            await expect(make().service.migrate({provider: "elastic"}))
+            await expect((await make()).service.migrate({provider: "elastic"}))
                 .rejects.toThrow("Provider \"elastic\" has no old plugin to migrate");
             expect(vol.existsSync(newPath())).toBe(false);
         });
@@ -798,7 +780,7 @@ describe("MigrationService", () => {
         it("asks whether to move the backups, and moves them when the answer is yes", async () => {
             prompts.promptConfirm.mockResolvedValue(true);
 
-            const report = await withTerminal(true, () => make().service.migrate());
+            const report = await withTerminal(true, async () => (await make()).service.migrate());
 
             expect(prompts.promptConfirm).toHaveBeenCalledTimes(1);
             expect(prompts.promptConfirm).toHaveBeenCalledWith(expect.objectContaining({
@@ -817,7 +799,7 @@ describe("MigrationService", () => {
         it("leaves the backups where they are when the answer is no, and still migrates the config", async () => {
             prompts.promptConfirm.mockResolvedValue(false);
 
-            const report = await withTerminal(true, () => make().service.migrate());
+            const report = await withTerminal(true, async () => (await make()).service.migrate());
 
             expect(vol.existsSync(oldBackup("main", "shop", "a.sql"))).toBe(true);
             expect(vol.existsSync(newBackup("main", "shop", "a.sql"))).toBe(false);
@@ -826,7 +808,7 @@ describe("MigrationService", () => {
         });
 
         it("moves the backups without asking when --move-backups is passed", async () => {
-            const report = await withTerminal(false, () => make().service.migrate({moveBackups: true}));
+            const report = await withTerminal(false, async () => (await make()).service.migrate({moveBackups: true}));
 
             expect(prompts.promptConfirm).not.toHaveBeenCalled();
             expect(vol.existsSync(newBackup("main", "shop", "a.sql"))).toBe(true);
@@ -836,13 +818,13 @@ describe("MigrationService", () => {
         it("does not ask when there are no backups", async () => {
             vol.rmSync(oldBackup(), {recursive: true});
 
-            await withTerminal(true, () => make().service.migrate());
+            await withTerminal(true, async () => (await make()).service.migrate());
 
             expect(prompts.promptConfirm).not.toHaveBeenCalled();
         });
 
         it("leaves the backups alone when there is no terminal to ask in", async () => {
-            const report = await withTerminal(false, () => make().service.migrate());
+            const report = await withTerminal(false, async () => (await make()).service.migrate());
 
             expect(prompts.promptConfirm).not.toHaveBeenCalled();
             expect(vol.existsSync(oldBackup("main", "shop", "a.sql"))).toBe(true);
@@ -850,7 +832,7 @@ describe("MigrationService", () => {
         });
 
         it("neither asks nor moves on a dry run", async () => {
-            const report = await withTerminal(true, () => make().service.migrate({dryRun: true}));
+            const report = await withTerminal(true, async () => (await make()).service.migrate({dryRun: true}));
 
             expect(prompts.promptConfirm).not.toHaveBeenCalled();
             expect(vol.existsSync(oldBackup("main", "shop", "a.sql"))).toBe(true);
@@ -859,7 +841,7 @@ describe("MigrationService", () => {
         });
 
         it("says that it would move them on a dry run with --move-backups", async () => {
-            const report = await withTerminal(true, () => make().service.migrate({dryRun: true, moveBackups: true}));
+            const report = await withTerminal(true, async () => (await make()).service.migrate({dryRun: true, moveBackups: true}));
 
             expect(report).toContain("would be moved to");
             expect(vol.existsSync(oldBackup("main", "shop", "a.sql"))).toBe(true);
@@ -868,7 +850,7 @@ describe("MigrationService", () => {
         it("reports the files that were not moved because they already exist", async () => {
             writeFile(newBackup("main", "shop", "a.sql"), "new");
 
-            const report = await make().service.migrate({moveBackups: true});
+            const report = await (await make()).service.migrate({moveBackups: true});
 
             expect(report).toContain("moved 1 files");
             expect(report).toContain("1 files were not moved");
@@ -880,8 +862,8 @@ describe("MigrationService", () => {
         it("asks again on the next run for the backups that were left", async () => {
             prompts.promptConfirm.mockResolvedValueOnce(false).mockResolvedValueOnce(true);
 
-            await withTerminal(true, () => make().service.migrate());
-            await withTerminal(true, () => make().service.migrate());
+            await withTerminal(true, async () => (await make()).service.migrate());
+            await withTerminal(true, async () => (await make()).service.migrate());
 
             expect(prompts.promptConfirm).toHaveBeenCalledTimes(2);
             expect(vol.existsSync(newBackup("main", "shop", "a.sql"))).toBe(true);
@@ -891,7 +873,7 @@ describe("MigrationService", () => {
             vol.rmSync(legacyPath());
             prompts.promptConfirm.mockResolvedValue(true);
 
-            const report = await withTerminal(true, () => make().service.migrate());
+            const report = await withTerminal(true, async () => (await make()).service.migrate());
 
             expect(report).toContain("no config of the \"mariadb\" plugin found");
             expect(vol.existsSync(newBackup("main", "shop", "a.sql"))).toBe(true);
@@ -900,7 +882,7 @@ describe("MigrationService", () => {
         it("does not ask when the old config can't be read", async () => {
             vol.writeFileSync(legacyPath(), "{ not json");
 
-            await expect(withTerminal(true, () => make().service.migrate())).rejects.toThrow("can't read");
+            await expect(withTerminal(true, async () => (await make()).service.migrate())).rejects.toThrow("can't read");
             expect(prompts.promptConfirm).not.toHaveBeenCalled();
         });
     });

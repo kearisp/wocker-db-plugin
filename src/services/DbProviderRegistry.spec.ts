@@ -1,26 +1,18 @@
-import {describe, it, expect} from "@jest/globals";
+import {describe, it, expect, beforeAll} from "@jest/globals";
 import {Image} from "@wocker/helpers";
+import {DbTestContext} from "../../test/DbTestContext";
 import {DbProviderRegistry} from "./DbProviderRegistry";
-import {ElasticProvider} from "../providers/ElasticProvider";
-import {MariadbProvider} from "../providers/MariadbProvider";
-import {MemcachedProvider} from "../providers/MemcachedProvider";
-import {MongodbProvider} from "../providers/MongodbProvider";
-import {MysqlProvider} from "../providers/MysqlProvider";
-import {PgsqlProvider} from "../providers/PgsqlProvider";
-import {RedisProvider} from "../providers/RedisProvider";
 import {DbProvider} from "../types/DbProvider";
 
 
 describe("DbProviderRegistry", () => {
-    const registry = new DbProviderRegistry(
-        new MariadbProvider({} as any, {} as any, {} as any),
-        new MysqlProvider({} as any, {} as any, {} as any),
-        new PgsqlProvider({} as any, {} as any, {} as any),
-        new RedisProvider({} as any, {} as any),
-        new ElasticProvider({} as any),
-        new MemcachedProvider({} as any),
-        new MongodbProvider({} as any, {} as any)
-    );
+    let registry: DbProviderRegistry;
+
+    beforeAll(async () => {
+        const ctx = await DbTestContext.build({dir: "/wocker"});
+
+        registry = ctx.get(DbProviderRegistry);
+    });
 
     it("has a provider for every type", () => {
         expect(registry.all().map((provider) => provider.type).sort()).toEqual([...DbProvider.values()].sort());

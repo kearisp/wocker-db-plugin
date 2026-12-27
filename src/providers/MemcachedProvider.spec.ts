@@ -1,4 +1,5 @@
 import {describe, it, expect, jest, beforeEach, afterEach} from "@jest/globals";
+import {DbTestContext} from "../../test/DbTestContext";
 import {MemcachedProvider} from "./MemcachedProvider";
 import {DbInstance} from "../makes/DbInstance";
 import {MemcachedInstance} from "../makes/MemcachedInstance";
@@ -6,6 +7,7 @@ import {DbProvider} from "../types/DbProvider";
 import {StorageType} from "../types/StorageType";
 
 jest.mock("@wocker/prompts", () => ({
+    ...jest.requireActual<object>("@wocker/prompts"),
     promptConfirm: jest.fn(),
     promptInput: jest.fn(),
     promptSelect: jest.fn()
@@ -20,21 +22,10 @@ const prompts = require("@wocker/prompts") as {
 
 
 describe("MemcachedProvider", () => {
-    const container = {
-        inspect: jest.fn<() => Promise<any>>(),
-        start: jest.fn<() => Promise<void>>()
-    };
+    let ctx: DbTestContext,
+        dockerService: DbTestContext["dockerService"];
 
-    const dockerService = {
-        removeContainer: jest.fn<(name: string) => Promise<void>>(),
-        getContainer: jest.fn<(name: string) => Promise<any>>(),
-        createContainer: jest.fn<(params: any) => Promise<any>>(),
-        hasVolume: jest.fn<(name: string) => Promise<boolean>>(),
-        createVolume: jest.fn<(name: string) => Promise<void>>(),
-        rmVolume: jest.fn<(name: string) => Promise<void>>()
-    };
-
-    const make = () => new MemcachedProvider(dockerService as any);
+    const make = () => ctx.get(MemcachedProvider);
 
     const instance = (params: Partial<DbInstance.Params> = {}) => {
         return new MemcachedInstance({
@@ -44,13 +35,11 @@ describe("MemcachedProvider", () => {
         });
     };
 
-    beforeEach(() => {
+    beforeEach(async () => {
         jest.resetAllMocks();
 
-        dockerService.getContainer.mockResolvedValue(null);
-        dockerService.createContainer.mockResolvedValue(container);
-        container.inspect.mockResolvedValue({State: {Running: false}});
-        jest.spyOn(console, "info").mockImplementation(() => {});
+        ctx = await DbTestContext.build({dir: "/wocker"});
+        dockerService = ctx.dockerService;
     });
 
     afterEach(() => {
@@ -78,8 +67,8 @@ describe("MemcachedProvider", () => {
                 ports: undefined
             });
             expect(dockerService.createVolume).not.toHaveBeenCalled();
-            expect(container.start).toHaveBeenCalledTimes(1);
-            expect(console.info).toHaveBeenCalledWith("Started main at memcached-main.ws");
+            expect(await ctx.status("memcached-main.ws")).toBe("running");
+            expect(ctx.stdout).toContain("Started main at memcached-main.ws\n");
         });
 
         it("uses the image of the instance and exposes the port", async () => {
@@ -92,28 +81,28 @@ describe("MemcachedProvider", () => {
         });
 
         it("only starts a container that already exists, and recreates it on restart", async () => {
-            dockerService.getContainer.mockResolvedValue(container);
+            const {id} = await ctx.create("memcached-main.ws");
 
             await make().start(instance());
 
             expect(dockerService.createContainer).not.toHaveBeenCalled();
-            expect(container.start).toHaveBeenCalledTimes(1);
-
-            dockerService.getContainer.mockResolvedValue(null);
+            expect(await ctx.status("memcached-main.ws")).toBe("running");
 
             await make().start(instance(), {restart: true});
 
             expect(dockerService.removeContainer).toHaveBeenCalledWith("memcached-main.ws");
             expect(dockerService.createContainer).toHaveBeenCalledTimes(1);
+            expect(await ctx.status("memcached-main.ws")).toBe("running");
+            expect((await ctx.container("memcached-main.ws"))?.id).not.toBe(id);
         });
 
         it("does not start a container that is running", async () => {
-            dockerService.getContainer.mockResolvedValue(container);
-            container.inspect.mockResolvedValue({State: {Running: true}});
+            await ctx.run("memcached-main.ws");
 
             await make().start(instance());
 
-            expect(container.start).not.toHaveBeenCalled();
+            expect(dockerService.createContainer).not.toHaveBeenCalled();
+            expect(ctx.stdout).not.toContain("Started");
         });
 
         it("refuses an external instance", async () => {

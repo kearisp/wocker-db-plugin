@@ -46,6 +46,16 @@ export const PGSQL_LEGACY_BACKUPS = "plugins/pgsql/dump";
 export const REDIS_IMAGE = "redis:8.6";
 export const REDIS_PORT = 6379;
 export const REDIS_DATA_PATH = "/data";
+// The redis plugin has the same marker, so either plugin can finish a move that was interrupted.
+export const REDIS_MIGRATION_MARKER = ".wocker-migration";
+// The marker stays in the new directory until everything is moved, so an interrupted run can be repeated.
+export const REDIS_MIGRATION_SCRIPT = [
+    "set -e",
+    `touch /new/${REDIS_MIGRATION_MARKER}`,
+    "cp -a /old/. /new/",
+    "find /old -mindepth 1 -delete",
+    `rm -f /new/${REDIS_MIGRATION_MARKER}`
+].join("\n");
 export const REDIS_DATABASE_PATTERN = /^\d+$/;
 
 export const ELASTIC_IMAGE = "docker.elastic.co/elasticsearch/elasticsearch:8.15.3";

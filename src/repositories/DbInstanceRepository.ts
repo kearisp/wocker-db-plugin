@@ -68,10 +68,7 @@ export class DbInstanceRepository {
         this.config.save();
     }
 
-    /**
-     * Adds the instances that don't exist yet and makes the given one the default if there is no default yet.
-     * Unlike save() it never makes an imported instance the default on its own.
-     */
+    // Unlike save() it never makes an imported instance the default on its own.
     public import(instances: DbInstance[], defaultName?: string): void {
         const fresh = instances.filter((instance) => !this.has(instance.name));
 
@@ -96,7 +93,6 @@ export class DbInstanceRepository {
         this.config.save();
     }
 
-    /** The default instance, unless the name in the config is of an instance that is gone */
     public getDefault(): DbInstance | undefined {
         const name = this.config.default;
 

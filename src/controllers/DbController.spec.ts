@@ -1,5 +1,8 @@
 import {describe, it, expect, jest, beforeEach} from "@jest/globals";
+import {Test} from "@wocker/testing";
 import {DbController} from "./DbController";
+import {DbService} from "../services/DbService";
+import {MigrationService} from "../services/MigrationService";
 import {StorageType} from "../types/StorageType";
 
 
@@ -38,10 +41,24 @@ describe("DbController", () => {
         migrate: jest.fn<(options?: unknown) => Promise<string>>()
     };
 
-    const controller = new DbController(dbService as any, migrationService as any);
+    let controller: DbController;
 
-    beforeEach(() => {
+    beforeEach(async () => {
         jest.resetAllMocks();
+
+        const context = await Test
+            .createTestingModule({
+                providers: [
+                    DbController,
+                    DbService,
+                    MigrationService
+                ]
+            })
+            .overrideProvider(DbService).useValue(dbService)
+            .overrideProvider(MigrationService).useValue(migrationService)
+            .build();
+
+        controller = context.get(DbController);
     });
 
     describe("commands", () => {

@@ -1,10 +1,12 @@
 import {describe, it, expect, jest, beforeEach, afterEach} from "@jest/globals";
+import {DbTestContext} from "../../test/DbTestContext";
 import {ElasticProvider} from "./ElasticProvider";
 import {ElasticInstance} from "../makes/ElasticInstance";
 import {DbProvider} from "../types/DbProvider";
 import {StorageType} from "../types/StorageType";
 
 jest.mock("@wocker/prompts", () => ({
+    ...jest.requireActual<object>("@wocker/prompts"),
     promptConfirm: jest.fn(),
     promptInput: jest.fn(),
     promptSelect: jest.fn()
@@ -19,21 +21,10 @@ const prompts = require("@wocker/prompts") as {
 
 
 describe("ElasticProvider", () => {
-    const container = {
-        inspect: jest.fn<() => Promise<any>>(),
-        start: jest.fn<() => Promise<void>>()
-    };
+    let ctx: DbTestContext,
+        dockerService: DbTestContext["dockerService"];
 
-    const dockerService = {
-        removeContainer: jest.fn<(name: string) => Promise<void>>(),
-        getContainer: jest.fn<(name: string) => Promise<any>>(),
-        createContainer: jest.fn<(params: any) => Promise<any>>(),
-        hasVolume: jest.fn<(name: string) => Promise<boolean>>(),
-        createVolume: jest.fn<(name: string) => Promise<void>>(),
-        rmVolume: jest.fn<(name: string) => Promise<void>>()
-    };
-
-    const make = () => new ElasticProvider(dockerService as any);
+    const make = () => ctx.get(ElasticProvider);
 
     const instance = (params: Partial<ElasticInstance.Params> = {}) => {
         return new ElasticInstance({
@@ -43,14 +34,11 @@ describe("ElasticProvider", () => {
         });
     };
 
-    beforeEach(() => {
+    beforeEach(async () => {
         jest.resetAllMocks();
 
-        dockerService.getContainer.mockResolvedValue(null);
-        dockerService.hasVolume.mockResolvedValue(false);
-        dockerService.createContainer.mockResolvedValue(container);
-        container.inspect.mockResolvedValue({State: {Running: false}});
-        jest.spyOn(console, "info").mockImplementation(() => {});
+        ctx = await DbTestContext.build({dir: "/wocker"});
+        dockerService = ctx.dockerService;
     });
 
     afterEach(() => {
@@ -124,8 +112,8 @@ describe("ElasticProvider", () => {
                 volumes: ["wocker-elastic-main:/usr/share/elasticsearch/data"],
                 ports: undefined
             });
-            expect(container.start).toHaveBeenCalledTimes(1);
-            expect(console.info).toHaveBeenCalledWith("Started main at elastic-main.ws");
+            expect(await ctx.status("elastic-main.ws")).toBe("running");
+            expect(ctx.stdout).toContain("Started main at elastic-main.ws\n");
         });
 
         it("turns security on when there is a password", async () => {
@@ -141,7 +129,7 @@ describe("ElasticProvider", () => {
         });
 
         it("exposes the port, and uses the image and the volume of the instance", async () => {
-            dockerService.hasVolume.mockResolvedValue(true);
+            await ctx.createVolumes("shared");
 
             await make().start(instance({
                 containerPort: 9201,
@@ -158,28 +146,28 @@ describe("ElasticProvider", () => {
         });
 
         it("only starts a container that already exists, and recreates it on restart", async () => {
-            dockerService.getContainer.mockResolvedValue(container);
+            const {id} = await ctx.create("elastic-main.ws");
 
             await make().start(instance());
 
             expect(dockerService.createContainer).not.toHaveBeenCalled();
-            expect(container.start).toHaveBeenCalledTimes(1);
-
-            dockerService.getContainer.mockResolvedValue(null);
+            expect(await ctx.status("elastic-main.ws")).toBe("running");
 
             await make().start(instance(), {restart: true});
 
             expect(dockerService.removeContainer).toHaveBeenCalledWith("elastic-main.ws");
             expect(dockerService.createContainer).toHaveBeenCalledTimes(1);
+            expect(await ctx.status("elastic-main.ws")).toBe("running");
+            expect((await ctx.container("elastic-main.ws"))?.id).not.toBe(id);
         });
 
         it("does not start a container that is running", async () => {
-            dockerService.getContainer.mockResolvedValue(container);
-            container.inspect.mockResolvedValue({State: {Running: true}});
+            await ctx.run("elastic-main.ws");
 
             await make().start(instance());
 
-            expect(container.start).not.toHaveBeenCalled();
+            expect(dockerService.createContainer).not.toHaveBeenCalled();
+            expect(ctx.stdout).not.toContain("Started");
         });
 
         it("refuses an external instance and a storage that is not a volume", async () => {
@@ -200,12 +188,13 @@ describe("ElasticProvider", () => {
 
     describe("destroy", () => {
         it("removes the container and the default volume", async () => {
-            dockerService.hasVolume.mockResolvedValue(true);
+            await ctx.create("elastic-main.ws", {volumes: ["wocker-elastic-main:/data"]});
 
             await make().destroy(instance());
 
             expect(dockerService.removeContainer).toHaveBeenCalledWith("elastic-main.ws");
             expect(dockerService.rmVolume).toHaveBeenCalledWith("wocker-elastic-main");
+            expect(await ctx.volumes()).toEqual([]);
         });
 
         it("does not fail when the volume was never created", async () => {
@@ -215,12 +204,13 @@ describe("ElasticProvider", () => {
         });
 
         it("keeps a custom volume", async () => {
-            dockerService.hasVolume.mockResolvedValue(true);
+            await ctx.create("elastic-main.ws", {volumes: ["shared:/data"]});
 
             await make().destroy(instance({volume: "shared"}));
 
             expect(dockerService.rmVolume).not.toHaveBeenCalled();
-            expect(console.info).toHaveBeenCalledWith("Deletion of custom volume \"shared\" skipped.");
+            expect(await ctx.volumes()).toEqual(["shared"]);
+            expect(ctx.stdout).toContain("Deletion of custom volume \"shared\" skipped.\n");
         });
 
         it("does not touch an external instance", async () => {

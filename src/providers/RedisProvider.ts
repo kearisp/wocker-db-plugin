@@ -1,12 +1,14 @@
 import {
     AppFileSystemService,
     DockerService,
-    FileSystem,
     Injectable,
     Optional,
     ReadStreamService,
-    StdinService
+    StdinService,
+    StdoutService,
+    WriteStreamService
 } from "@wocker/core";
+import {FileSystem} from "@wocker/helpers";
 import Path from "path";
 import {DbInstance} from "../makes/DbInstance";
 import {RedisInstance} from "../makes/RedisInstance";
@@ -17,10 +19,13 @@ import {StorageType} from "../types/StorageType";
 import {askContainerPort, askStorage} from "../prompts";
 import {validateName} from "../utils/validateName";
 import {
+    DB_DIR,
     PLUGINS_DIR,
     REDIS_PORT,
     REDIS_DATA_PATH,
     REDIS_DATABASE_PATTERN,
+    REDIS_MIGRATION_MARKER,
+    REDIS_MIGRATION_SCRIPT,
     REDIS_COMMANDER_HOSTNAME
 } from "../env";
 
@@ -37,14 +42,18 @@ export class RedisProvider extends DbProviderContract<RedisInstance> {
         protected readonly appFs: AppFileSystemService,
         protected readonly dockerService: DockerService,
         @Optional()
+        protected readonly stdoutService: StdoutService = new WriteStreamService(process.stdout),
+        @Optional()
         protected readonly stdinService: StdinService = new ReadStreamService(process.stdin)
     ) {
         super();
     }
 
-    // Unlike the other old plugins, the redis one kept the data of an instance in its own directory,
-    // <data dir>/plugins/redis/<instance>, and migrated instances must find it there.
     protected get dataFs(): FileSystem {
+        return this.appFs.cd(Path.join(DB_DIR, this.type));
+    }
+
+    protected get oldDataFs(): FileSystem {
         return this.appFs.cd(Path.join(PLUGINS_DIR, this.legacyPlugin));
     }
 
@@ -73,7 +82,6 @@ export class RedisProvider extends DbProviderContract<RedisInstance> {
             containerPort
         } = params;
 
-        // Redis has no users (the old plugin only had a password), so the user name and the root password are not kept.
         const props: RedisInstance.Params = {
             name,
             provider: this.type,
@@ -105,7 +113,6 @@ export class RedisProvider extends DbProviderContract<RedisInstance> {
                 throw new Error("Invalid storage type");
             }
 
-            // The volume setting names the volume or the directory of the storage it was set for.
             if(params.storage !== instance.storage) {
                 instance.volume = undefined;
             }
@@ -137,8 +144,6 @@ export class RedisProvider extends DbProviderContract<RedisInstance> {
             throw new Error(`Instance "${instance.name}" is external`);
         }
 
-        const dir = this.getDataDir(instance);
-
         if(options.restart) {
             await this.dockerService.removeContainer(instance.containerName);
         }
@@ -162,6 +167,12 @@ export class RedisProvider extends DbProviderContract<RedisInstance> {
 
                 case StorageType.FILESYSTEM:
                 default: {
+                    const dir = this.getDataDir(instance);
+
+                    if(this.hasOldData(dir)) {
+                        await this.migrateData(instance, dir);
+                    }
+
                     this.dataFs.mkdir(dir, {
                         recursive: true
                     });
@@ -196,7 +207,7 @@ export class RedisProvider extends DbProviderContract<RedisInstance> {
         if(!Running) {
             await container.start();
 
-            console.info(`Started ${instance.name} at ${instance.containerName}`);
+            this.stdoutService.write(`Started ${instance.name} at ${instance.containerName}\n`);
         }
     }
 
@@ -214,7 +225,7 @@ export class RedisProvider extends DbProviderContract<RedisInstance> {
         switch(instance.storage) {
             case StorageType.VOLUME: {
                 if(instance.volume !== instance.defaultVolume) {
-                    console.info(`Deletion of custom volume "${instance.volume}" skipped.`);
+                    this.stdoutService.write(`Deletion of custom volume "${instance.volume}" skipped.\n`);
                     break;
                 }
 
@@ -226,7 +237,16 @@ export class RedisProvider extends DbProviderContract<RedisInstance> {
 
             case StorageType.FILESYSTEM:
             default: {
-                this.dataFs.rm(this.getDataDir(instance), {
+                const dir = this.getDataDir(instance);
+
+                if(this.hasOldData(dir)) {
+                    this.oldDataFs.rm(dir, {
+                        recursive: true,
+                        force: true
+                    });
+                }
+
+                this.dataFs.rm(dir, {
                     recursive: true,
                     force: true
                 });
@@ -235,7 +255,6 @@ export class RedisProvider extends DbProviderContract<RedisInstance> {
         }
     }
 
-    /** Redis databases are numbered, so the database is the number that redis-cli selects with -n */
     public async connect(instance: RedisInstance, options: DbProviderContract.ConnectOptions = {}): Promise<void> {
         if(instance.isExternal) {
             throw new Error(`Instance "${instance.name}" is external, connect to ${instance.host}:${instance.port ?? REDIS_PORT} with a Redis client`);
@@ -316,6 +335,78 @@ export class RedisProvider extends DbProviderContract<RedisInstance> {
         }
 
         return container;
+    }
+
+    // The old location also has config.json of the old plugin, so a file is not a data directory.
+    protected hasOldData(dir: string): boolean {
+        return this.oldDataFs.exists(dir) && this.oldDataFs.stat(dir).isDirectory();
+    }
+
+    protected async migrateData(instance: RedisInstance, dir: string): Promise<void> {
+        const oldPath = this.oldDataFs.path(dir),
+              newPath = this.dataFs.path(dir),
+              containerName = `redis-${dir}-migration.ws`;
+
+        if(this.dataFs.exists(dir)) {
+            const files = this.dataFs.readdir(dir);
+
+            if(this.oldDataFs.readdir(dir).length > 0 && files.length > 0 && !files.includes(REDIS_MIGRATION_MARKER)) {
+                throw new Error(`Can't move data of "${instance.name}" from ${oldPath}: ${newPath} is not empty`);
+            }
+        }
+
+        // Redis writes its dump on shutdown, so it has to be stopped before the data is moved.
+        await this.dockerService.removeContainer(instance.containerName);
+
+        if(await this.dockerService.getContainer(instance.containerName)) {
+            throw new Error(`Can't move data of "${instance.name}": failed to remove container ${instance.containerName}`);
+        }
+
+        if(this.oldDataFs.readdir(dir).length > 0) {
+            this.stdoutService.write(`Moving data of "${instance.name}" from ${oldPath} to ${newPath}\n`);
+
+            this.dataFs.mkdir(dir, {
+                recursive: true
+            });
+
+            await this.dockerService.removeContainer(containerName);
+            await this.dockerService.pullImage(instance.image);
+
+            // The files belong to the user of the container, so the host user may have no rights to move them.
+            const container = await this.dockerService.createContainer({
+                name: containerName,
+                image: instance.image,
+                user: "root",
+                entrypoint: ["sh", "-c", REDIS_MIGRATION_SCRIPT],
+                internal: true,
+                volumes: [
+                    `${oldPath}:/old`,
+                    `${newPath}:/new`
+                ]
+            });
+
+            try {
+                await container.start();
+
+                const {StatusCode} = await container.wait();
+
+                if(StatusCode !== 0) {
+                    const logs = await container.logs({
+                        stdout: true,
+                        stderr: true
+                    });
+
+                    throw new Error(`Failed to move data of "${instance.name}" from ${oldPath} to ${newPath}: ${logs.toString().trim()}`);
+                }
+            }
+            finally {
+                await this.dockerService.removeContainer(containerName);
+            }
+        }
+
+        this.oldDataFs.rm(dir, {
+            recursive: true
+        });
     }
 
     protected getDataDir(instance: RedisInstance): string {

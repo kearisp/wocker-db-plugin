@@ -1,8 +1,10 @@
 import {describe, it, expect, jest, beforeEach, afterEach} from "@jest/globals";
-import {FileSystem, FileSystemDriver} from "@wocker/core";
+import {StdinService} from "@wocker/core";
 import {vol} from "memfs";
+import {DbTestContext} from "../../test/DbTestContext";
+import {DbAdminRegistry} from "./DbAdminRegistry";
+import {DbProviderRegistry} from "./DbProviderRegistry";
 import {DbService} from "./DbService";
-import {DbConfigService} from "./DbConfigService";
 import {DbInstanceRepository} from "../repositories/DbInstanceRepository";
 
 jest.mock("@wocker/prompts", () => ({
@@ -43,7 +45,6 @@ describe("DbService", () => {
         databases: jest.fn<(instance: any) => Promise<string[]>>()
     });
 
-    // mariadb is served by phpMyAdmin, pgsql by pgAdmin, and "cache" by no admin tool at all.
     const mariadb = fakeProvider("mariadb", "phpmyadmin"),
           pgsql = fakeProvider("pgsql", "pgadmin"),
           cache = fakeProvider("cache");
@@ -66,30 +67,35 @@ describe("DbService", () => {
 
     const providers: Record<string, ReturnType<typeof fakeProvider>> = {mariadb, pgsql, cache};
 
-    const dockerService = {
-        getContainer: jest.fn<(name: string) => Promise<any>>()
+    const registry = {
+        has: (type: string) => type in providers,
+        get: (type: string) => {
+            if(!(type in providers)) {
+                throw new Error(`Database provider "${type}" not found`);
+            }
+
+            return providers[type];
+        },
+        all: () => Object.values(providers)
     };
 
     const stdinService = {isTTY: false};
 
-    const make = () => {
-        const configService = new DbConfigService({fs: new FileSystem(dir, vol as unknown as FileSystemDriver)} as any),
-              registry = {
-                  has: (type: string) => type in providers,
-                  get: (type: string) => {
-                      if(!(type in providers)) {
-                          throw new Error(`Database provider "${type}" not found`);
-                      }
-
-                      return providers[type];
-                  },
-                  all: () => Object.values(providers)
-              },
-              repository = new DbInstanceRepository(configService, registry as any);
+    // A context of its own every time: it reads what is in the config file, as a new process would.
+    const make = async () => {
+        const ctx = await DbTestContext.build({
+            dir,
+            overrides: [
+                [DbProviderRegistry, registry],
+                [DbAdminRegistry, adminRegistry],
+                [StdinService, stdinService]
+            ]
+        });
 
         return {
-            repository,
-            service: new DbService(dockerService as any, repository, registry as any, adminRegistry as any, stdinService as any)
+            ctx,
+            repository: ctx.get(DbInstanceRepository),
+            service: ctx.get(DbService)
         };
     };
 
@@ -103,9 +109,6 @@ describe("DbService", () => {
         stdinService.isTTY = false;
 
         jest.resetAllMocks();
-
-        dockerService.getContainer.mockResolvedValue(null);
-        jest.spyOn(console, "info").mockImplementation(() => {});
     });
 
     afterEach(() => {
@@ -115,7 +118,7 @@ describe("DbService", () => {
 
     describe("resolve", () => {
         it("finds an instance by name", async () => {
-            const {service, repository} = make();
+            const {service, repository} = await make();
 
             add(repository, "mariadb", "main");
 
@@ -123,14 +126,14 @@ describe("DbService", () => {
         });
 
         it("fails when the instance does not exist", async () => {
-            const {service} = make();
+            const {service} = await make();
 
             await expect(service.resolve("nope")).rejects.toThrow("Instance \"nope\" not found");
             await expect(service.resolve("nope", "mariadb")).rejects.toThrow("Instance \"nope\" not found");
         });
 
         it("checks the provider of a named instance", async () => {
-            const {service, repository} = make();
+            const {service, repository} = await make();
 
             add(repository, "mariadb", "main");
 
@@ -139,11 +142,11 @@ describe("DbService", () => {
         });
 
         it("rejects an unknown provider", async () => {
-            await expect(make().service.resolve("main", "oracle")).rejects.toThrow("Database provider \"oracle\" not found");
+            await expect((await make()).service.resolve("main", "oracle")).rejects.toThrow("Database provider \"oracle\" not found");
         });
 
         it("uses the default instance, the first one that was created", async () => {
-            const {service, repository} = make();
+            const {service, repository} = await make();
 
             add(repository, "mariadb", "first");
             add(repository, "pgsql", "second");
@@ -152,11 +155,11 @@ describe("DbService", () => {
         });
 
         it("explains what to do when there is no default instance", async () => {
-            await expect(make().service.resolve()).rejects.toThrow("No default instance");
+            await expect((await make()).service.resolve()).rejects.toThrow("No default instance");
         });
 
         it("uses the default instance when it is of the given provider", async () => {
-            const {service, repository} = make();
+            const {service, repository} = await make();
 
             add(repository, "pgsql", "a");
             add(repository, "pgsql", "b");
@@ -165,7 +168,7 @@ describe("DbService", () => {
         });
 
         it("uses the only instance of the given provider when the default is of another one", async () => {
-            const {service, repository} = make();
+            const {service, repository} = await make();
 
             add(repository, "mariadb", "a");
             add(repository, "pgsql", "b");
@@ -174,7 +177,7 @@ describe("DbService", () => {
         });
 
         it("says so when the given provider has no instances", async () => {
-            const {service, repository} = make();
+            const {service, repository} = await make();
 
             add(repository, "mariadb", "a");
 
@@ -182,7 +185,7 @@ describe("DbService", () => {
         });
 
         it("needs the name when the provider has several instances and the default is of another one", async () => {
-            const {service, repository} = make();
+            const {service, repository} = await make();
 
             add(repository, "mariadb", "a");
             add(repository, "pgsql", "b");
@@ -193,7 +196,7 @@ describe("DbService", () => {
         });
 
         it("asks which instance of the provider to use in a terminal", async () => {
-            const {service, repository} = make();
+            const {service, repository} = await make();
 
             add(repository, "mariadb", "a");
             add(repository, "pgsql", "b");
@@ -209,7 +212,7 @@ describe("DbService", () => {
 
     describe("create", () => {
         it("saves what the provider returns, under a valid free name", async () => {
-            const {service, repository} = make();
+            const {service, repository} = await make();
 
             mariadb.create.mockImplementation(async (params) => mariadb.make({...params, provider: "mariadb"}));
 
@@ -221,7 +224,7 @@ describe("DbService", () => {
         });
 
         it("asks for another name when the given one is invalid or taken", async () => {
-            const {service, repository} = make();
+            const {ctx, service, repository} = await make();
 
             add(repository, "mariadb", "taken");
             mariadb.create.mockImplementation(async (params) => mariadb.make({...params, provider: "mariadb"}));
@@ -232,12 +235,12 @@ describe("DbService", () => {
 
             expect(prompts.promptInput).toHaveBeenCalledTimes(2);
             expect(mariadb.create).toHaveBeenNthCalledWith(1, {name: "fresh"});
-            expect(console.info).toHaveBeenCalledWith(expect.stringContaining("is invalid"));
-            expect(console.info).toHaveBeenCalledWith("Instance \"taken\" already exists (MariaDB)");
+            expect(ctx.stdout).toContain("is invalid");
+            expect(ctx.stdout).toContain("Instance \"taken\" already exists (MariaDB)\n");
         });
 
         it("asks for another name when an instance of another provider has it", async () => {
-            const {service, repository} = make();
+            const {ctx, service, repository} = await make();
 
             add(repository, "pgsql", "main");
             mariadb.create.mockImplementation(async (params) => mariadb.make({...params, provider: "mariadb"}));
@@ -245,13 +248,13 @@ describe("DbService", () => {
 
             await service.create({name: "main", provider: "mariadb"});
 
-            expect(console.info).toHaveBeenCalledWith("Instance \"main\" already exists (PostgreSQL)");
+            expect(ctx.stdout).toContain("Instance \"main\" already exists (PostgreSQL)\n");
             expect(mariadb.create).toHaveBeenCalledWith({name: "other"});
             expect(repository.list().map((i) => [i.provider, i.name])).toEqual([["pgsql", "main"], ["mariadb", "other"]]);
         });
 
         it("does not let the prompted name be one that another provider has", async () => {
-            const {service, repository} = make();
+            const {service, repository} = await make();
 
             add(repository, "pgsql", "main");
             mariadb.create.mockImplementation(async (params) => mariadb.make({...params, provider: "mariadb"}));
@@ -266,7 +269,7 @@ describe("DbService", () => {
         });
 
         it("rebuilds the admin tool right away only for an external instance", async () => {
-            const {service} = make();
+            const {service} = await make();
 
             mariadb.create.mockImplementation(async (params) => mariadb.make({...params, provider: "mariadb"}));
 
@@ -282,7 +285,7 @@ describe("DbService", () => {
 
     describe("destroy", () => {
         it("refuses to destroy the default instance without --force", async () => {
-            const {service, repository} = make();
+            const {service, repository} = await make();
 
             add(repository, "mariadb", "main");
 
@@ -291,19 +294,19 @@ describe("DbService", () => {
         });
 
         it("destroys the default instance with --force", async () => {
-            const {service, repository} = make();
+            const {service, repository} = await make();
 
             add(repository, "mariadb", "main");
 
             await service.destroy({name: "main", yes: true, force: true});
 
             expect(mariadb.destroy).toHaveBeenCalledTimes(1);
-            expect(make().repository.list()).toEqual([]);
-            expect(make().repository.getDefault()).toBeUndefined();
+            expect((await make()).repository.list()).toEqual([]);
+            expect((await make()).repository.getDefault()).toBeUndefined();
         });
 
         it("destroys another instance and rebuilds the admin tool without it", async () => {
-            const {service, repository} = make();
+            const {service, repository} = await make();
 
             add(repository, "mariadb", "main");
             add(repository, "mariadb", "other");
@@ -311,11 +314,11 @@ describe("DbService", () => {
             await service.destroy({name: "other", yes: true});
 
             expect(phpMyAdmin.start).toHaveBeenCalledTimes(1);
-            expect(make().repository.list().map((i) => i.name)).toEqual(["main"]);
+            expect((await make()).repository.list().map((i) => i.name)).toEqual(["main"]);
         });
 
         it("keeps everything when the confirmation is declined", async () => {
-            const {service, repository} = make();
+            const {service, repository} = await make();
 
             add(repository, "mariadb", "main");
             add(repository, "mariadb", "other");
@@ -323,13 +326,13 @@ describe("DbService", () => {
 
             await expect(service.destroy({name: "other"})).rejects.toThrow("Aborted");
             expect(mariadb.destroy).not.toHaveBeenCalled();
-            expect(make().repository.list()).toHaveLength(2);
+            expect((await make()).repository.list()).toHaveLength(2);
         });
     });
 
     describe("use", () => {
         it("makes an instance of any provider the default one", async () => {
-            const {service, repository} = make();
+            const {service, repository} = await make();
 
             add(repository, "mariadb", "a");
             add(repository, "mariadb", "b");
@@ -337,15 +340,15 @@ describe("DbService", () => {
 
             await service.use("c");
 
-            expect(make().repository.getDefault()?.name).toBe("c");
+            expect((await make()).repository.getDefault()?.name).toBe("c");
 
             await service.use("b");
 
-            expect(make().repository.getDefault()?.name).toBe("b");
+            expect((await make()).repository.getDefault()?.name).toBe("b");
         });
 
         it("shows the default instance", async () => {
-            const {service, repository} = make();
+            const {service, repository} = await make();
 
             add(repository, "pgsql", "c");
             add(repository, "mariadb", "a");
@@ -354,13 +357,13 @@ describe("DbService", () => {
         });
 
         it("says so when there is no default", async () => {
-            expect(await make().service.use()).toBe("No default instance");
+            expect(await (await make()).service.use()).toBe("No default instance");
         });
     });
 
     describe("start and stop", () => {
         it("starts the resolved instance and rebuilds the admin tool", async () => {
-            const {service, repository} = make();
+            const {service, repository} = await make();
 
             add(repository, "mariadb", "main");
 
@@ -371,7 +374,7 @@ describe("DbService", () => {
         });
 
         it("creates an instance first when there are none", async () => {
-            const {service, repository} = make();
+            const {service, repository} = await make();
 
             mariadb.create.mockImplementation(async (params) => mariadb.make({...params, provider: "mariadb"}));
             prompts.promptInput.mockResolvedValue("first");
@@ -383,7 +386,7 @@ describe("DbService", () => {
         });
 
         it("stops the resolved instance and rebuilds the admin tool", async () => {
-            const {service, repository} = make();
+            const {service, repository} = await make();
 
             add(repository, "mariadb", "main");
 
@@ -394,7 +397,7 @@ describe("DbService", () => {
         });
 
         it("rebuilds the admin tool of the provider, and only that one", async () => {
-            const {service, repository} = make();
+            const {service, repository} = await make();
 
             add(repository, "pgsql", "main");
 
@@ -406,7 +409,7 @@ describe("DbService", () => {
         });
 
         it("leaves the admin tools alone for a provider that has none", async () => {
-            const {service, repository} = make();
+            const {service, repository} = await make();
 
             add(repository, "cache", "main");
 
@@ -422,7 +425,7 @@ describe("DbService", () => {
 
     describe("list", () => {
         it("shows the provider and marks the one default instance", async () => {
-            const {service, repository} = make();
+            const {service, repository} = await make();
 
             add(repository, "mariadb", "main");
             add(repository, "pgsql", "other");
@@ -436,7 +439,7 @@ describe("DbService", () => {
         });
 
         it("filters by provider", async () => {
-            const {service, repository} = make();
+            const {service, repository} = await make();
 
             add(repository, "mariadb", "main");
             add(repository, "pgsql", "other");
@@ -448,8 +451,8 @@ describe("DbService", () => {
         });
     });
 
-    it("completes instance names, of one provider when it is given", () => {
-        const {service, repository} = make();
+    it("completes instance names, of one provider when it is given", async () => {
+        const {service, repository} = await make();
 
         add(repository, "mariadb", "main");
         add(repository, "pgsql", "pg");
@@ -462,7 +465,7 @@ describe("DbService", () => {
 
     describe("admin", () => {
         it("hands the settings to the admin tool that was named, not to a provider", async () => {
-            const {service} = make();
+            const {service} = await make();
 
             await service.admin({tool: "pgadmin", enable: true, login: "a@b.c"});
 
@@ -471,7 +474,7 @@ describe("DbService", () => {
         });
 
         it("needs to know which tool when there are several and no terminal to ask in", async () => {
-            await expect(make().service.admin({enable: true})).rejects.toThrow("Pass the admin tool (phpmyadmin, pgadmin)");
+            await expect((await make()).service.admin({enable: true})).rejects.toThrow("Pass the admin tool (phpmyadmin, pgadmin)");
             expect(phpMyAdmin.configure).not.toHaveBeenCalled();
         });
 
@@ -479,13 +482,13 @@ describe("DbService", () => {
             stdinService.isTTY = true;
             prompts.promptSelect.mockResolvedValue("phpmyadmin");
 
-            await make().service.admin({enable: true});
+            await (await make()).service.admin({enable: true});
 
             expect(phpMyAdmin.configure).toHaveBeenCalledWith({enable: true});
         });
 
         it("does not ask when a tool is the only one", async () => {
-            const {service} = make();
+            const {service} = await make();
 
             delete adminTools.pgadmin;
 
@@ -501,12 +504,14 @@ describe("DbService", () => {
         });
 
         it("falls back to asking when the tool that was named does not exist", async () => {
-            await expect(make().service.admin({tool: "adminer"})).rejects.toThrow("Pass the admin tool");
-            expect(console.info).toHaveBeenCalledWith("Admin tool \"adminer\" not found");
+            const {ctx, service} = await make();
+
+            await expect(service.admin({tool: "adminer"})).rejects.toThrow("Pass the admin tool");
+            expect(ctx.stdout).toContain("Admin tool \"adminer\" not found\n");
         });
 
-        it("completes the names of the tools", () => {
-            expect(make().service.getAdminTools()).toEqual(["phpmyadmin", "pgadmin"]);
+        it("completes the names of the tools", async () => {
+            expect((await make()).service.getAdminTools()).toEqual(["phpmyadmin", "pgadmin"]);
         });
     });
 });

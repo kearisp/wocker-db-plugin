@@ -2,8 +2,12 @@ import {
     DockerService,
     Injectable,
     Optional,
+    PluginConfigService,
     ReadStreamService,
-    StdinService
+    StderrService,
+    StdinService,
+    StdoutService,
+    WriteStreamService
 } from "@wocker/core";
 import {promptConfirm, promptInput, promptSelect} from "@wocker/prompts";
 import {DbInstance} from "../makes/DbInstance";
@@ -15,7 +19,7 @@ import {validateName} from "../utils/validateName";
 import {DbProviderRegistry} from "./DbProviderRegistry";
 import {DbAdminRegistry} from "./DbAdminRegistry";
 import {DbAdminService} from "./DbAdminService";
-import {WORKSPACE_NETWORK} from "../env";
+import {PGADMIN_VOLUME, WORKSPACE_NETWORK} from "../env";
 
 
 @Injectable("DB_SERVICE")
@@ -25,8 +29,13 @@ export class DbService {
         protected readonly repository: DbInstanceRepository,
         protected readonly registry: DbProviderRegistry,
         protected readonly adminRegistry: DbAdminRegistry,
+        protected readonly pluginConfigService: PluginConfigService,
         @Optional()
-        protected readonly stdinService: StdinService = new ReadStreamService(process.stdin)
+        protected readonly stdinService: StdinService = new ReadStreamService(process.stdin),
+        @Optional()
+        protected readonly stdoutService: StdoutService = new WriteStreamService(process.stdout),
+        @Optional()
+        protected readonly stderrService: StderrService = new WriteStreamService(process.stderr)
     ) {}
 
     public getProviderTypes(): DbProvider[] {
@@ -283,18 +292,17 @@ export class DbService {
         return instance;
     }
 
-    // Instances of all the providers share one backups directory, laid out by instance name.
     protected async resolveNewName(name?: string): Promise<string> {
         if(name) {
             const valid = validateName(name),
                   taken = this.takenMessage(name);
 
             if(valid !== true) {
-                console.info(valid);
+                this.stdoutService.write(`${valid}\n`);
                 name = undefined;
             }
             else if(taken) {
-                console.info(taken);
+                this.stdoutService.write(`${taken}\n`);
                 name = undefined;
             }
         }
@@ -328,7 +336,7 @@ export class DbService {
                 return this.registry.get(type).type;
             }
 
-            console.info(`Database provider "${type}" not found`);
+            this.stdoutService.write(`Database provider "${type}" not found\n`);
         }
 
         const providers = this.registry.all();
@@ -359,7 +367,7 @@ export class DbService {
                 return tool;
             }
 
-            console.info(`Admin tool "${tool}" not found`);
+            this.stdoutService.write(`Admin tool "${tool}" not found\n`);
         }
 
         const tools = this.adminRegistry.tools();
@@ -379,13 +387,51 @@ export class DbService {
         });
     }
 
-    // The admin tool lists the instances of all its providers, so it is rebuilt whenever one of them changes.
     protected async syncAdmin(type: DbProvider): Promise<void> {
         const tool = this.registry.get(type).adminTool;
 
         if(tool) {
             await this.adminRegistry.get(tool).start();
         }
+    }
+
+    public async uninstall(): Promise<void> {
+        const fs = this.pluginConfigService.fs,
+              instances = this.repository.list().filter((instance) => !instance.isExternal);
+
+        for(const tool of this.adminRegistry.tools()) {
+            await this.adminRegistry.get(tool).stop();
+        }
+
+        for(const instance of instances) {
+            await this.registry.get(instance.provider).stop(instance);
+        }
+
+        // The data of the instances is kept outside of the plugin dir, so an empty dir doesn't mean there is nothing to lose.
+        if(instances.length === 0 && (!fs.exists() || fs.readdir("").length === 0)) {
+            fs.rm("", {recursive: true, force: true});
+            return;
+        }
+
+        const remove = this.stdinService.isTTY && await promptConfirm({
+            message: "Remove all database instances with their data, backups and admin tools data? This action cannot be undone.",
+            default: false
+        });
+
+        if(!remove) {
+            this.stderrService.write(`Database data is kept: instances data and ${fs.path()}\n`);
+            return;
+        }
+
+        for(const instance of instances) {
+            await this.registry.get(instance.provider).destroy(instance);
+        }
+
+        if(await this.dockerService.hasVolume(PGADMIN_VOLUME)) {
+            await this.dockerService.rmVolume(PGADMIN_VOLUME);
+        }
+
+        fs.rm("", {recursive: true, force: true});
     }
 }
 

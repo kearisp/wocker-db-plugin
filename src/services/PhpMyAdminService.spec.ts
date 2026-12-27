@@ -1,14 +1,16 @@
 import {describe, it, expect, jest, beforeEach, afterEach} from "@jest/globals";
-import {FileSystem, FileSystemDriver} from "@wocker/core";
 import {vol} from "memfs";
 import Path from "path";
+import {DbTestContext} from "../../test/DbTestContext";
 import {PhpMyAdminService} from "./PhpMyAdminService";
-import {AdminServerService} from "./AdminServerService";
 import {DbConfigService} from "./DbConfigService";
+import {DbProviderRegistry} from "./DbProviderRegistry";
 import {DbInstanceRepository} from "../repositories/DbInstanceRepository";
 import {DbAdminTool} from "../types/DbAdminTool";
+import {DbProvider} from "../types/DbProvider";
 
 jest.mock("@wocker/prompts", () => ({
+    ...jest.requireActual<object>("@wocker/prompts"),
     promptConfirm: jest.fn(),
     promptInput: jest.fn(),
     promptSelect: jest.fn()
@@ -21,67 +23,22 @@ const prompts = require("@wocker/prompts") as {
 
 
 describe("PhpMyAdminService", () => {
-    let dir: string;
+    let ctx: DbTestContext,
+        dockerService: DbTestContext["dockerService"],
+        proxyService: DbTestContext["proxyService"],
+        dir: string;
 
-    const container = {
-        inspect: jest.fn<() => Promise<any>>(),
-        start: jest.fn<() => Promise<void>>()
-    };
-
-    const dockerService = {
-        getContainer: jest.fn<(name: string) => Promise<any>>(),
-        removeContainer: jest.fn<(name: string) => Promise<void>>(),
-        createContainer: jest.fn<(params: any) => Promise<any>>(),
-        pullImage: jest.fn<(tag: string) => Promise<void>>(),
-        exec: jest.fn<(name: string, cmd: string[]) => Promise<void>>()
-    };
-
-    const proxyService = {
-        start: jest.fn<() => Promise<void>>()
-    };
-
-    const fakeProvider = (type: string, adminTool?: DbAdminTool) => ({
-        type,
-        adminTool,
-        make: (params: any) => ({
-            ...params,
-            containerName: `${type}-${params.name}.ws`,
-            isExternal: !!params.host,
-            toObject: () => params
-        }),
-        adminServer: (instance: any) => ({
-            host: instance.host || instance.containerName,
-            username: instance.isExternal ? instance.username : "root",
-            password: instance.isExternal ? instance.password : instance.rootPassword
-        })
+    const make = () => ({
+        configService: ctx.get(DbConfigService),
+        repository: ctx.get(DbInstanceRepository),
+        service: ctx.get(PhpMyAdminService)
     });
 
-    const providers = [
-        fakeProvider("mariadb", DbAdminTool.PHPMYADMIN),
-        fakeProvider("mysql", DbAdminTool.PHPMYADMIN),
-        fakeProvider("pgsql")
-    ];
+    // What a new process would read from the config file.
+    const storedSettings = async () => {
+        const fresh = await DbTestContext.build({dir});
 
-    const make = () => {
-        const configService = new DbConfigService({fs: new FileSystem(Path.join(dir, "plugins", "db"), vol as unknown as FileSystemDriver)} as any),
-              registry = {
-                  has: (type: string) => providers.some((provider) => provider.type === type),
-                  get: (type: string) => providers.find((provider) => provider.type === type),
-                  all: () => providers
-              },
-              repository = new DbInstanceRepository(configService, registry as any);
-
-        return {
-            configService,
-            repository,
-            service: new PhpMyAdminService(
-                dockerService as any,
-                proxyService as any,
-                {fs: new FileSystem(Path.join(dir, "plugins", "db"), vol as unknown as FileSystemDriver)} as any,
-                configService,
-                new AdminServerService(dockerService as any, repository, registry as any)
-            )
-        };
+        return fresh.get(PhpMyAdminService).settings;
     };
 
     const enable = (configService: DbConfigService, hostname = "pma.workspace") => {
@@ -89,28 +46,19 @@ describe("PhpMyAdminService", () => {
     };
 
     const add = (repository: DbInstanceRepository, type: string, name: string, extra: object = {}) => {
-        repository.save(providers.find((provider) => provider.type === type)!.make({name, provider: type, ...extra}) as any);
-    };
-
-    // The containers of the instances, which are not the one of the admin tool.
-    const running = (...names: string[]) => {
-        const instanceContainer = {inspect: async () => ({State: {Running: true}})};
-
-        dockerService.getContainer.mockImplementation(async (name) => names.includes(name) ? instanceContainer : null);
+        repository.save(ctx.get(DbProviderRegistry).get(type).make({name, provider: type as DbProvider, ...extra}));
     };
 
     const adminConfig = () => vol.readFileSync(Path.join(dir, "plugins", "db", "phpmyadmin", "config.user.inc.php"), "utf8");
 
-    beforeEach(() => {
+    beforeEach(async () => {
         vol.reset();
         dir = "/wocker";
 
         jest.resetAllMocks();
 
-        dockerService.getContainer.mockResolvedValue(null);
-        dockerService.createContainer.mockResolvedValue(container);
-        container.inspect.mockResolvedValue({State: {Running: false}});
-        jest.spyOn(console, "info").mockImplementation(() => {});
+        ctx = await DbTestContext.build({dir});
+        ({dockerService, proxyService} = ctx);
     });
 
     afterEach(() => {
@@ -137,7 +85,7 @@ describe("PhpMyAdminService", () => {
             const {service, repository} = make();
 
             add(repository, "mariadb", "main");
-            running("mariadb-main.ws");
+            await ctx.run("mariadb-main.ws");
 
             await service.start();
 
@@ -150,7 +98,7 @@ describe("PhpMyAdminService", () => {
 
             enable(configService);
             add(repository, "mariadb", "main", {rootPassword: "root"});
-            running("mariadb-main.ws");
+            await ctx.run("mariadb-main.ws");
 
             await service.start();
 
@@ -177,7 +125,7 @@ describe("PhpMyAdminService", () => {
                     `${Path.join(pmaDir, "upload")}:/etc/phpmyadmin/upload`
                 ]
             });
-            expect(container.start).toHaveBeenCalledTimes(1);
+            expect(await ctx.status("pma.workspace")).toBe("running");
             expect(proxyService.start).toHaveBeenCalledTimes(1);
             expect(vol.existsSync(Path.join(dir, "plugins", "mariadb"))).toBe(false);
         });
@@ -189,7 +137,7 @@ describe("PhpMyAdminService", () => {
             add(repository, "mariadb", "main", {rootPassword: "maria-root"});
             add(repository, "mysql", "legacy", {rootPassword: "mysql-root"});
             add(repository, "pgsql", "pg");
-            running("mariadb-main.ws", "mysql-legacy.ws", "pgsql-pg.ws");
+            await ctx.run("mariadb-main.ws", "mysql-legacy.ws", "pgsql-pg.ws");
 
             await service.start();
 
@@ -209,7 +157,7 @@ describe("PhpMyAdminService", () => {
             add(repository, "mariadb", "remote", {host: "db.example.com", username: "u", password: "p"});
             add(repository, "mariadb", "stopped", {rootPassword: "x"});
             add(repository, "mariadb", "main", {rootPassword: "root"});
-            running("mariadb-main.ws");
+            await ctx.run("mariadb-main.ws");
 
             await service.start();
 
@@ -226,9 +174,7 @@ describe("PhpMyAdminService", () => {
             enable(configService);
             add(repository, "mariadb", "main", {rootPassword: "root"});
             add(repository, "mariadb", "remote", {host: "db.example.com", username: "u", password: "p"});
-            dockerService.getContainer.mockImplementation(async (name) => {
-                return name === "mariadb-main.ws" ? {inspect: async () => ({State: {Running: false}})} : null;
-            });
+            await ctx.create("mariadb-main.ws");
 
             await service.start();
 
@@ -296,8 +242,7 @@ describe("PhpMyAdminService", () => {
         });
 
         describe("with a container that is already there", () => {
-            // Starts the tool once to learn the hash its container gets, then makes that container the existing one.
-            const existing = async (state: {running: boolean; hash?: string}) => {
+            const existing = async () => {
                 const {service, configService, repository} = make();
 
                 enable(configService);
@@ -305,24 +250,13 @@ describe("PhpMyAdminService", () => {
 
                 await service.start();
 
-                const hash = dockerService.createContainer.mock.calls[0][0].labels["wocker.hash"],
-                      current = {
-                          inspect: jest.fn<() => Promise<any>>().mockResolvedValue({
-                              Config: {Labels: {"wocker.hash": state.hash ?? hash}},
-                              State: {Running: state.running}
-                          }),
-                          start: jest.fn<() => Promise<void>>()
-                      };
-
                 jest.clearAllMocks();
-                dockerService.getContainer.mockImplementation(async (name) => name === "pma.workspace" ? current : null);
-                dockerService.createContainer.mockResolvedValue(container);
 
-                return {service, repository, current};
+                return {service, repository, id: (await ctx.container("pma.workspace"))?.id};
             };
 
             it("keeps a running one and only rewrites the list of servers", async () => {
-                const {service, repository, current} = await existing({running: true});
+                const {service, repository, id} = await existing();
 
                 add(repository, "mariadb", "other", {host: "other.example.com", username: "u", password: "p"});
 
@@ -332,22 +266,28 @@ describe("PhpMyAdminService", () => {
                 expect(dockerService.createContainer).not.toHaveBeenCalled();
                 expect(dockerService.pullImage).not.toHaveBeenCalled();
                 expect(dockerService.exec).not.toHaveBeenCalled();
-                expect(current.start).not.toHaveBeenCalled();
+                expect((await ctx.container("pma.workspace"))?.id).toBe(id);
                 expect(adminConfig()).toContain("other.example.com");
             });
 
             it("starts a stopped one instead of making a new one", async () => {
-                const {service, current} = await existing({running: false});
+                const {service, id} = await existing();
 
+                await (await ctx.container("pma.workspace"))?.stop();
                 await service.start();
 
                 expect(dockerService.createContainer).not.toHaveBeenCalled();
-                expect(current.start).toHaveBeenCalledTimes(1);
+                expect((await ctx.container("pma.workspace"))?.id).toBe(id);
+                expect(await ctx.status("pma.workspace")).toBe("running");
                 expect(proxyService.start).toHaveBeenCalledTimes(1);
             });
 
             it("replaces one that was made otherwise, like the container of the old mariadb plugin", async () => {
-                const {service} = await existing({running: true, hash: "old"});
+                const {service, configService, repository} = make();
+
+                enable(configService);
+                add(repository, "mariadb", "remote", {host: "db.example.com", username: "u", password: "p"});
+                await ctx.run("pma.workspace");
 
                 await service.start();
 
@@ -377,7 +317,7 @@ describe("PhpMyAdminService", () => {
 
             await service.configure({hostname: "pma.workspace", enable: true});
 
-            expect(make().service.settings).toEqual({enabled: true, hostname: "pma.workspace"});
+            expect(await storedSettings()).toEqual({enabled: true, hostname: "pma.workspace"});
             expect(dockerService.createContainer).toHaveBeenCalledTimes(1);
         });
 
@@ -388,7 +328,7 @@ describe("PhpMyAdminService", () => {
 
             await service.configure({disable: true});
 
-            expect(make().service.settings.enabled).toBe(false);
+            expect((await storedSettings()).enabled).toBe(false);
             expect(dockerService.removeContainer).toHaveBeenCalledWith("pma.workspace");
             expect(dockerService.createContainer).not.toHaveBeenCalled();
         });
@@ -401,7 +341,7 @@ describe("PhpMyAdminService", () => {
             await service.configure({hostname: "new.workspace"});
 
             expect(dockerService.removeContainer).toHaveBeenCalledWith("old.workspace");
-            expect(make().service.settings).toEqual({enabled: true, hostname: "new.workspace"});
+            expect(await storedSettings()).toEqual({enabled: true, hostname: "new.workspace"});
         });
 
         it("asks for the hostname when nothing is passed", async () => {
@@ -410,7 +350,7 @@ describe("PhpMyAdminService", () => {
             await make().service.configure();
 
             expect(prompts.promptInput).toHaveBeenCalledWith(expect.objectContaining({default: "phpmyadmin.workspace"}));
-            expect(make().service.settings.hostname).toBe("asked.workspace");
+            expect((await storedSettings()).hostname).toBe("asked.workspace");
         });
 
         it("does not ask when it is only switched", async () => {

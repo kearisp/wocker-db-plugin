@@ -3,7 +3,10 @@ import {
     ProxyService,
     DockerService,
     FileSystem,
-    PluginConfigService
+    Optional,
+    PluginConfigService,
+    StdoutService,
+    WriteStreamService
 } from "@wocker/core";
 import {promptInput} from "@wocker/prompts";
 import Crypto from "crypto";
@@ -31,10 +34,6 @@ import {
 } from "../env";
 
 
-/**
- * One phpMyAdmin for every provider that declares it as its admin tool, so databases of several types
- * can be browsed in the same place. It does not belong to any provider.
- */
 @Injectable()
 export class PhpMyAdminService extends DbAdminService {
     public readonly tool: DbAdminTool = DbAdminTool.PHPMYADMIN;
@@ -44,7 +43,9 @@ export class PhpMyAdminService extends DbAdminService {
         protected readonly proxyService: ProxyService,
         protected readonly pluginConfigService: PluginConfigService,
         protected readonly configService: DbConfigService,
-        protected readonly adminServers: AdminServerService
+        protected readonly adminServers: AdminServerService,
+        @Optional()
+        protected readonly stdoutService: StdoutService = new WriteStreamService(process.stdout)
     ) {
         super();
     }
@@ -141,7 +142,6 @@ export class PhpMyAdminService extends DbAdminService {
         if(existing) {
             const {Config, State} = await existing.inspect();
 
-            // A container made otherwise (another image, the mounts of the old mariadb plugin) is replaced.
             if(Config?.Labels?.[ADMIN_HASH_LABEL] === hash) {
                 if(!State.Running) {
                     await existing.start();
@@ -177,7 +177,7 @@ export class PhpMyAdminService extends DbAdminService {
 
         await this.proxyService.start();
 
-        console.info(`phpMyAdmin started at http://${hostname}`);
+        this.stdoutService.write(`phpMyAdmin started at http://${hostname}\n`);
     }
 
     public async stop(): Promise<void> {

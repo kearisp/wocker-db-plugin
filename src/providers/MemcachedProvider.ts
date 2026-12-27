@@ -1,4 +1,10 @@
-import {DockerService, Injectable} from "@wocker/core";
+import {
+    DockerService,
+    Injectable,
+    Optional,
+    StdoutService,
+    WriteStreamService
+} from "@wocker/core";
 import {DbInstance} from "../makes/DbInstance";
 import {MemcachedInstance} from "../makes/MemcachedInstance";
 import {DbProvider} from "../types/DbProvider";
@@ -13,7 +19,9 @@ export class MemcachedProvider extends DbProviderContract<MemcachedInstance> {
     public readonly legacyPlugin: string = "memcached";
 
     public constructor(
-        protected readonly dockerService: DockerService
+        protected readonly dockerService: DockerService,
+        @Optional()
+        protected readonly stdoutService: StdoutService = new WriteStreamService(process.stdout)
     ) {
         super();
     }
@@ -110,7 +118,7 @@ export class MemcachedProvider extends DbProviderContract<MemcachedInstance> {
         if(!Running) {
             await container.start();
 
-            console.info(`Started ${instance.name} at ${instance.containerName}`);
+            this.stdoutService.write(`Started ${instance.name} at ${instance.containerName}\n`);
         }
     }
 

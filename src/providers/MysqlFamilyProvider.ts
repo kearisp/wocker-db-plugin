@@ -57,7 +57,6 @@ export abstract class MysqlFamilyProvider<I extends MysqlFamilyInstance> extends
     protected abstract makeInstance(params: MysqlFamilyInstance.Params): I;
     protected abstract containerEnv(instance: I): Record<string, string>;
 
-    // Instance data goes to <data dir>/db/<provider>/<instance>, where the old plugins kept it.
     protected get dataFs(): FileSystem {
         return this.appFs.cd(Path.join(DB_DIR, this.type));
     }
@@ -120,7 +119,6 @@ export abstract class MysqlFamilyProvider<I extends MysqlFamilyInstance> extends
                 throw new Error("Invalid storage type");
             }
 
-            // The volume setting names the volume or the directory of the storage it was set for.
             if(params.storage !== instance.storage) {
                 instance.volume = undefined;
             }
@@ -159,7 +157,7 @@ export abstract class MysqlFamilyProvider<I extends MysqlFamilyInstance> extends
         let container = await this.dockerService.getContainer(instance.containerName);
 
         if(!container) {
-            console.info(`Starting ${instance.name} service...`);
+            this.stdoutService.write(`Starting ${instance.name} service...\n`);
 
             const volumes: string[] = [];
 
@@ -214,7 +212,7 @@ export abstract class MysqlFamilyProvider<I extends MysqlFamilyInstance> extends
     }
 
     public async stop(instance: I): Promise<void> {
-        console.info(`${DbProvider.label(this.type)} stopping...`);
+        this.stdoutService.write(`${DbProvider.label(this.type)} stopping...\n`);
 
         await this.dockerService.removeContainer(instance.containerName);
     }
@@ -229,7 +227,7 @@ export abstract class MysqlFamilyProvider<I extends MysqlFamilyInstance> extends
         switch(instance.storage) {
             case StorageType.VOLUME: {
                 if(instance.volume !== instance.defaultVolume) {
-                    console.info(`Deletion of custom volume "${instance.volume}" skipped.`);
+                    this.stdoutService.write(`Deletion of custom volume "${instance.volume}" skipped.\n`);
                     break;
                 }
 
@@ -349,7 +347,7 @@ export abstract class MysqlFamilyProvider<I extends MysqlFamilyInstance> extends
             throw new Error(`Backup failed with exit code ${code}`);
         }
 
-        console.info("Backup created");
+        this.stdoutService.write("Backup created\n");
     }
 
     public async deleteBackup(instance: I, options: DbProviderContract.DeleteBackupOptions = {}): Promise<void> {
@@ -373,7 +371,7 @@ export abstract class MysqlFamilyProvider<I extends MysqlFamilyInstance> extends
             throw new Error(`Restore failed with exit code ${code}`);
         }
 
-        console.info("Restored");
+        this.stdoutService.write("Restored\n");
     }
 
     protected authEnv(instance: I): string[] | undefined {

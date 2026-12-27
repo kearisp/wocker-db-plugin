@@ -1,15 +1,14 @@
 import {describe, it, expect, jest, beforeEach, afterEach} from "@jest/globals";
-import {FileSystem, FileSystemDriver} from "@wocker/core";
 import {vol} from "memfs";
 import Path from "path";
-import {Duplex} from "stream";
+import {DbTestContext} from "../../test/DbTestContext";
 import {MongodbProvider} from "./MongodbProvider";
 import {MongodbInstance} from "../makes/MongodbInstance";
-import {BackupService} from "../services/BackupService";
 import {DbProvider} from "../types/DbProvider";
 import {StorageType} from "../types/StorageType";
 
 jest.mock("@wocker/prompts", () => ({
+    ...jest.requireActual<object>("@wocker/prompts"),
     promptConfirm: jest.fn(),
     promptInput: jest.fn(),
     promptSelect: jest.fn()
@@ -24,30 +23,13 @@ const prompts = require("@wocker/prompts") as {
 
 
 describe("MongodbProvider", () => {
-    let dir: string,
+    let ctx: DbTestContext,
+        dockerService: DbTestContext["dockerService"],
+        dir: string,
         appDir: string,
         pluginDir: string;
 
-    const container = {
-        inspect: jest.fn<() => Promise<any>>(),
-        start: jest.fn<() => Promise<void>>()
-    };
-
-    const dockerService = {
-        removeContainer: jest.fn<(name: string) => Promise<void>>(),
-        getContainer: jest.fn<(name: string) => Promise<any>>(),
-        createContainer: jest.fn<(params: any) => Promise<any>>(),
-        hasVolume: jest.fn<(name: string) => Promise<boolean>>(),
-        createVolume: jest.fn<(name: string) => Promise<void>>(),
-        rmVolume: jest.fn<(name: string) => Promise<void>>(),
-        attachStream: jest.fn<(stream: any) => Promise<any>>()
-    };
-
-    const make = () => {
-        const backupService = new BackupService(new FileSystem(appDir, vol as unknown as FileSystemDriver) as any, {fs: new FileSystem(pluginDir, vol as unknown as FileSystemDriver)} as any);
-
-        return new MongodbProvider(dockerService as any, backupService);
-    };
+    const make = () => ctx.get(MongodbProvider);
 
     const instance = (params: Partial<MongodbInstance.Params> = {}) => {
         return new MongodbInstance({
@@ -61,64 +43,9 @@ describe("MongodbProvider", () => {
 
     const AUTH = ["--username", "root", "--password", "pw", "--authenticationDatabase", "admin"];
 
-    /**
-     * A container that runs tools: it records what was run, answers with the given output and exit code,
-     * and keeps what was written to the stdin of the tool.
-     */
-    const toolContainer = (options: {output?: string | Buffer; error?: string; exitCode?: number} = {}) => {
-        const execs: any[] = [],
-              stdin: Buffer[] = [];
-
-        return {
-            execs,
-            stdin,
-            modem: {
-                demuxStream: (stream: Duplex, stdout: NodeJS.WritableStream, stderr: NodeJS.WritableStream) => {
-                    stream.on("data", (chunk: Buffer) => stdout.write(chunk));
-
-                    if(options.error) {
-                        stderr.write(options.error);
-                    }
-                }
-            },
-            exec: async (params: any) => {
-                execs.push(params);
-
-                const stream = new Duplex({
-                    read() {},
-                    write(chunk, _encoding, callback) {
-                        stdin.push(Buffer.from(chunk));
-                        callback();
-                    },
-                    final(callback) {
-                        this.push(null);
-                        callback();
-                    }
-                });
-
-                return {
-                    start: async () => {
-                        if(!params.AttachStdin) {
-                            setImmediate(() => {
-                                if(options.output) {
-                                    stream.push(options.output);
-                                }
-
-                                stream.push(null);
-                            });
-                        }
-
-                        return stream;
-                    },
-                    inspect: async () => ({ExitCode: options.exitCode ?? 0})
-                };
-            }
-        };
-    };
-
     const backupFile = (...parts: string[]) => Path.join(pluginDir, "backups", ...parts);
 
-    beforeEach(() => {
+    beforeEach(async () => {
         vol.reset();
         dir = "/wocker";
         appDir = Path.join(dir, "app");
@@ -128,11 +55,8 @@ describe("MongodbProvider", () => {
 
         jest.resetAllMocks();
 
-        dockerService.getContainer.mockResolvedValue(null);
-        dockerService.hasVolume.mockResolvedValue(false);
-        dockerService.createContainer.mockResolvedValue(container);
-        container.inspect.mockResolvedValue({State: {Running: false}});
-        jest.spyOn(console, "info").mockImplementation(() => {});
+        ctx = await DbTestContext.build({dir: appDir});
+        dockerService = ctx.dockerService;
     });
 
     afterEach(() => {
@@ -200,12 +124,12 @@ describe("MongodbProvider", () => {
                 ],
                 ports: undefined
             });
-            expect(container.start).toHaveBeenCalledTimes(1);
-            expect(console.info).toHaveBeenCalledWith("Started main at mongodb-main.ws");
+            expect(await ctx.status("mongodb-main.ws")).toBe("running");
+            expect(ctx.stdout).toContain("Started main at mongodb-main.ws\n");
         });
 
         it("uses the volumes, the image and the port of the instance, and keeps the volumes that exist", async () => {
-            dockerService.hasVolume.mockResolvedValue(true);
+            await ctx.createVolumes("config", "data");
 
             await make().start(instance({volume: "data", configVolume: "config", image: "mongo:6", containerPort: 27018}));
 
@@ -218,28 +142,28 @@ describe("MongodbProvider", () => {
         });
 
         it("only starts a container that already exists, and recreates it on restart", async () => {
-            dockerService.getContainer.mockResolvedValue(container);
+            const {id} = await ctx.create("mongodb-main.ws");
 
             await make().start(instance());
 
             expect(dockerService.createContainer).not.toHaveBeenCalled();
-            expect(container.start).toHaveBeenCalledTimes(1);
-
-            dockerService.getContainer.mockResolvedValue(null);
+            expect(await ctx.status("mongodb-main.ws")).toBe("running");
 
             await make().start(instance(), {restart: true});
 
             expect(dockerService.removeContainer).toHaveBeenCalledWith("mongodb-main.ws");
             expect(dockerService.createContainer).toHaveBeenCalledTimes(1);
+            expect(await ctx.status("mongodb-main.ws")).toBe("running");
+            expect((await ctx.container("mongodb-main.ws"))?.id).not.toBe(id);
         });
 
         it("does not start a container that is running", async () => {
-            dockerService.getContainer.mockResolvedValue(container);
-            container.inspect.mockResolvedValue({State: {Running: true}});
+            await ctx.run("mongodb-main.ws");
 
             await make().start(instance());
 
-            expect(container.start).not.toHaveBeenCalled();
+            expect(dockerService.createContainer).not.toHaveBeenCalled();
+            expect(ctx.stdout).not.toContain("Started");
         });
 
         it("keeps the container and the volumes of an instance that was migrated under another name", async () => {
@@ -274,13 +198,14 @@ describe("MongodbProvider", () => {
 
     describe("destroy", () => {
         it("removes the container and both default volumes", async () => {
-            dockerService.hasVolume.mockResolvedValue(true);
+            await ctx.create("mongodb-main.ws", {volumes: ["wocker-mongodb-main:/data", "wocker-mongodb-config-main:/config"]});
 
             await make().destroy(instance());
 
             expect(dockerService.removeContainer).toHaveBeenCalledWith("mongodb-main.ws");
             expect(dockerService.rmVolume).toHaveBeenCalledWith("wocker-mongodb-config-main");
             expect(dockerService.rmVolume).toHaveBeenCalledWith("wocker-mongodb-main");
+            expect(await ctx.volumes()).toEqual([]);
         });
 
         it("does not fail when the volumes were never created", async () => {
@@ -290,13 +215,14 @@ describe("MongodbProvider", () => {
         });
 
         it("keeps a custom volume, and still removes the default one", async () => {
-            dockerService.hasVolume.mockResolvedValue(true);
+            await ctx.create("mongodb-main.ws", {volumes: ["shared:/data", "wocker-mongodb-config-main:/config"]});
 
             await make().destroy(instance({volume: "shared"}));
 
             expect(dockerService.rmVolume).toHaveBeenCalledTimes(1);
             expect(dockerService.rmVolume).toHaveBeenCalledWith("wocker-mongodb-config-main");
-            expect(console.info).toHaveBeenCalledWith("Deletion of custom volume \"shared\" skipped.");
+            expect(await ctx.volumes()).toEqual(["shared"]);
+            expect(ctx.stdout).toContain("Deletion of custom volume \"shared\" skipped.\n");
         });
 
         it("does not touch an external instance", async () => {
@@ -407,18 +333,18 @@ describe("MongodbProvider", () => {
 
     describe("clients", () => {
         it("lists the databases", async () => {
-            const tool = toolContainer({output: "admin\nconfig\nshop\n"});
-
-            dockerService.getContainer.mockResolvedValue(tool);
+            await ctx.run("mongodb-main.ws");
+            ctx.exec.for("mongodb-main.ws").reply({stdout: "admin\nconfig\nshop\n"});
 
             expect(await make().databases(instance())).toEqual(["admin", "config", "shop"]);
-            expect(tool.execs[0]).toEqual(expect.objectContaining({
+            expect(ctx.exec.calls[0].params).toEqual(expect.objectContaining({
                 Cmd: ["mongosh", ...AUTH, "--quiet", "--eval", "db.getMongo().getDBNames().forEach(function(i){print(i)})"]
             }));
         });
 
         it("fails with what the tool said when it fails", async () => {
-            dockerService.getContainer.mockResolvedValue(toolContainer({error: "MongoServerError: Authentication failed\n", exitCode: 1}));
+            await ctx.run("mongodb-main.ws");
+            ctx.exec.for("mongodb-main.ws").reply({stderr: "MongoServerError: Authentication failed\n", exitCode: 1});
 
             await expect(make().databases(instance())).rejects.toThrow("Authentication failed");
         });
@@ -435,50 +361,37 @@ describe("MongodbProvider", () => {
         });
 
         it("opens mongosh logged in against the admin database, in the given database or in the default one", async () => {
-            const exec = jest.fn<(params: any) => void>(),
-                  tool = {
-                      exec: async (params: any) => {
-                          exec(params);
-
-                          return {start: async () => "stream"};
-                      }
-                  };
-
-            dockerService.getContainer.mockResolvedValue(tool);
+            await ctx.run("mongodb-main.ws");
 
             await make().connect(instance(), {database: "shop"});
             await make().connect(instance());
 
-            expect(exec).toHaveBeenNthCalledWith(1, expect.objectContaining({Cmd: ["mongosh", ...AUTH, "shop"]}));
-            expect(exec).toHaveBeenNthCalledWith(2, expect.objectContaining({Cmd: ["mongosh", ...AUTH]}));
+            expect(ctx.exec.calls[0].params).toEqual(expect.objectContaining({Cmd: ["mongosh", ...AUTH, "shop"]}));
+            expect(ctx.exec.calls[1].params).toEqual(expect.objectContaining({Cmd: ["mongosh", ...AUTH]}));
             expect(dockerService.attachStream).toHaveBeenCalledTimes(2);
         });
     });
 
     describe("backup", () => {
         it("writes the archive that mongodump prints into the directory of this plugin", async () => {
-            const tool = toolContainer({output: Buffer.from([0x1f, 0x8b, 0x08, 0x00, 0xff])});
-
-            dockerService.getContainer.mockResolvedValue(tool);
+            await ctx.run("mongodb-main.ws");
+            ctx.exec.for("mongodb-main.ws").reply({stdout: Buffer.from([0x1f, 0x8b, 0x08, 0x00, 0xff])});
 
             await make().backup(instance(), {database: "shop", filename: "a.gz"});
 
-            expect(tool.execs[0]).toEqual(expect.objectContaining({
+            expect(ctx.exec.calls[0].params).toEqual(expect.objectContaining({
                 Cmd: ["mongodump", ...AUTH, "--db", "shop", "--archive", "--gzip"]
             }));
             expect(vol.readFileSync(backupFile("main", "shop", "a.gz"))).toEqual(Buffer.from([0x1f, 0x8b, 0x08, 0x00, 0xff]));
-            expect(console.info).toHaveBeenCalledWith("Backup created");
+            expect(ctx.stdout).toContain("Backup created\n");
         });
 
         it("asks for the database among the existing ones, and for the file name, which ends with .gz", async () => {
             prompts.promptSelect.mockResolvedValue("shop");
             prompts.promptInput.mockResolvedValue("backup");
 
-            // The container is looked up for the dump first, and then for the list of the databases.
-            const lister = toolContainer({output: "shop\nblog\n"}),
-                  dumper = toolContainer({output: "data"});
-
-            dockerService.getContainer.mockResolvedValueOnce(dumper).mockResolvedValueOnce(lister);
+            await ctx.run("mongodb-main.ws");
+            ctx.exec.for("mongodb-main.ws").reply({stdout: "shop\nblog\n"}, {stdout: "data"});
 
             await make().backup(instance());
 
@@ -488,7 +401,8 @@ describe("MongodbProvider", () => {
         });
 
         it("removes the file and fails when the tool does", async () => {
-            dockerService.getContainer.mockResolvedValue(toolContainer({output: "partial", exitCode: 1}));
+            await ctx.run("mongodb-main.ws");
+            ctx.exec.for("mongodb-main.ws").reply({stdout: "partial", exitCode: 1});
 
             await expect(make().backup(instance(), {database: "shop", filename: "a.gz"})).rejects.toThrow("Backup failed with exit code 1");
             expect(vol.existsSync(backupFile("main", "shop", "a.gz"))).toBe(false);
@@ -497,7 +411,7 @@ describe("MongodbProvider", () => {
         it("needs a started instance and refuses a file name that could leave the directory", async () => {
             await expect(make().backup(instance(), {database: "shop", filename: "a.gz"})).rejects.toThrow("is not started");
 
-            dockerService.getContainer.mockResolvedValue(toolContainer());
+            await ctx.run("mongodb-main.ws");
 
             await expect(make().backup(instance(), {database: "shop", filename: "../a.gz"})).rejects.toThrow("Invalid backup file name");
         });
@@ -521,24 +435,22 @@ describe("MongodbProvider", () => {
         it("feeds the archive to mongorestore, for the database of the backup only, replacing what is there", async () => {
             withBackup();
 
-            const tool = toolContainer();
-
-            dockerService.getContainer.mockResolvedValue(tool);
+            await ctx.run("mongodb-main.ws");
 
             await make().restore(instance(), {database: "shop", filename: "a.gz"});
 
-            expect(tool.execs[0]).toEqual(expect.objectContaining({
+            expect(ctx.exec.calls[0].params).toEqual(expect.objectContaining({
                 Cmd: ["mongorestore", ...AUTH, "--nsInclude", "shop.*", "--drop", "--archive", "--gzip"],
                 AttachStdin: true
             }));
-            expect(Buffer.concat(tool.stdin).toString()).toBe("archive");
-            expect(console.info).toHaveBeenCalledWith("Restored");
+            expect(ctx.exec.calls[0].stdin.toString()).toBe("archive");
+            expect(ctx.stdout).toContain("Restored\n");
         });
 
         it("asks for the database and the file among the backups that exist", async () => {
             withBackup();
             prompts.promptSelect.mockResolvedValueOnce("shop").mockResolvedValueOnce("a.gz");
-            dockerService.getContainer.mockResolvedValue(toolContainer());
+            await ctx.run("mongodb-main.ws");
 
             await make().restore(instance());
 
@@ -551,7 +463,8 @@ describe("MongodbProvider", () => {
 
             await expect(make().restore(instance(), {database: "shop", filename: "a.gz"})).rejects.toThrow("is not started");
 
-            dockerService.getContainer.mockResolvedValue(toolContainer({exitCode: 2}));
+            await ctx.run("mongodb-main.ws");
+            ctx.exec.for("mongodb-main.ws").reply({exitCode: 2});
 
             await expect(make().restore(instance(), {database: "shop", filename: "a.gz"})).rejects.toThrow("Restore failed with exit code 2");
         });

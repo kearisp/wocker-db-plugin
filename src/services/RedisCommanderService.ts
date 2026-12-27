@@ -1,7 +1,10 @@
 import {
     Injectable,
     ProxyService,
-    DockerService
+    DockerService,
+    Optional,
+    StdoutService,
+    WriteStreamService
 } from "@wocker/core";
 import {promptInput} from "@wocker/prompts";
 import {DbAdminTool} from "../types/DbAdminTool";
@@ -25,7 +28,9 @@ export class RedisCommanderService extends DbAdminService {
         protected readonly dockerService: DockerService,
         protected readonly proxyService: ProxyService,
         protected readonly configService: DbConfigService,
-        protected readonly adminServers: AdminServerService
+        protected readonly adminServers: AdminServerService,
+        @Optional()
+        protected readonly stdoutService: StdoutService = new WriteStreamService(process.stdout)
     ) {
         super();
     }
@@ -96,7 +101,7 @@ export class RedisCommanderService extends DbAdminService {
             const fields = [server.name, server.host, server.password ?? ""];
 
             if(fields.some((field) => REDIS_HOSTS_SEPARATORS.test(field))) {
-                console.info(`Redis Commander can't show "${server.name}": its name, host or password has a ":" or a ","`);
+                this.stdoutService.write(`Redis Commander can't show "${server.name}": its name, host or password has a ":" or a ","\n`);
                 continue;
             }
 
@@ -136,7 +141,7 @@ export class RedisCommanderService extends DbAdminService {
             await container.start();
             await this.proxyService.start();
 
-            console.info(`Redis Commander started at http://${hostname}`);
+            this.stdoutService.write(`Redis Commander started at http://${hostname}\n`);
         }
     }
 

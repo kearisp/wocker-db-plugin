@@ -59,7 +59,6 @@ export class PgsqlProvider extends DbProviderContract<PgsqlInstance> {
         super();
     }
 
-    // Instance data goes to <data dir>/db/pgsql/<instance>, where the old pgsql plugin kept it.
     protected get dataFs(): FileSystem {
         return this.appFs.cd(Path.join(DB_DIR, this.type));
     }
@@ -111,7 +110,6 @@ export class PgsqlProvider extends DbProviderContract<PgsqlInstance> {
     }
 
     public async upgrade(instance: PgsqlInstance, params: DbProviderContract.UpgradeParams): Promise<PgsqlInstance> {
-        // The data of an instance is where its storage points to, so moving it is not a matter of a setting.
         if(params.storage || params.volume) {
             throw new Error("Changing the storage of a PostgreSQL instance is not supported");
         }
@@ -195,7 +193,7 @@ export class PgsqlProvider extends DbProviderContract<PgsqlInstance> {
             await container.start();
         }
 
-        console.info(`Started ${instance.name} at ${instance.containerName}`);
+        this.stdoutService.write(`Started ${instance.name} at ${instance.containerName}\n`);
     }
 
     public async stop(instance: PgsqlInstance): Promise<void> {
@@ -212,7 +210,7 @@ export class PgsqlProvider extends DbProviderContract<PgsqlInstance> {
         switch(instance.storage) {
             case StorageType.VOLUME: {
                 if(instance.volume !== instance.defaultVolume) {
-                    console.info(`Deletion of custom volume "${instance.volume}" skipped.`);
+                    this.stdoutService.write(`Deletion of custom volume "${instance.volume}" skipped.\n`);
                     break;
                 }
 
@@ -332,7 +330,7 @@ export class PgsqlProvider extends DbProviderContract<PgsqlInstance> {
             throw new Error(`Backup failed with exit code ${code}`);
         }
 
-        console.info("Backup created");
+        this.stdoutService.write("Backup created\n");
     }
 
     public async deleteBackup(instance: PgsqlInstance, options: DbProviderContract.DeleteBackupOptions = {}): Promise<void> {
@@ -356,7 +354,7 @@ export class PgsqlProvider extends DbProviderContract<PgsqlInstance> {
             throw new Error(`Restore failed with exit code ${code}`);
         }
 
-        console.info("Restored");
+        this.stdoutService.write("Restored\n");
     }
 
     public fromLegacy(config: unknown): DbProviderContract.Legacy {

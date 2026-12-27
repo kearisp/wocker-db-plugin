@@ -1,10 +1,9 @@
 import {describe, it, expect, jest, beforeEach, afterEach} from "@jest/globals";
-import {FileSystem, FileSystemDriver} from "@wocker/core";
 import {vol} from "memfs";
-import Path from "path";
+import {DbTestContext} from "../../test/DbTestContext";
 import {MongoExpressService} from "./MongoExpressService";
-import {AdminServerService} from "./AdminServerService";
 import {DbConfigService} from "./DbConfigService";
+import {MariadbInstance} from "../makes/MariadbInstance";
 import {MongodbInstance} from "../makes/MongodbInstance";
 import {MongodbProvider} from "../providers/MongodbProvider";
 import {DbInstanceRepository} from "../repositories/DbInstanceRepository";
@@ -12,6 +11,7 @@ import {DbAdminTool} from "../types/DbAdminTool";
 import {DbProvider} from "../types/DbProvider";
 
 jest.mock("@wocker/prompts", () => ({
+    ...jest.requireActual<object>("@wocker/prompts"),
     promptConfirm: jest.fn(),
     promptInput: jest.fn(),
     promptSelect: jest.fn()
@@ -24,61 +24,22 @@ const prompts = require("@wocker/prompts") as {
 
 
 describe("MongoExpressService", () => {
-    let dir: string;
+    let ctx: DbTestContext,
+        dockerService: DbTestContext["dockerService"],
+        proxyService: DbTestContext["proxyService"],
+        dir: string;
 
-    const container = {
-        inspect: jest.fn<() => Promise<any>>(),
-        start: jest.fn<() => Promise<void>>()
-    };
+    const make = () => ({
+        configService: ctx.get(DbConfigService),
+        repository: ctx.get(DbInstanceRepository),
+        service: ctx.get(MongoExpressService)
+    });
 
-    const dockerService = {
-        getContainer: jest.fn<(name: string) => Promise<any>>(),
-        listContainer: jest.fn<(params: any) => Promise<any[]>>(),
-        removeContainer: jest.fn<(name: string) => Promise<void>>(),
-        createContainer: jest.fn<(params: any) => Promise<any>>(),
-        pullImage: jest.fn<(tag: string) => Promise<void>>()
-    };
+    // What a new process would read from the config file.
+    const storedSettings = async () => {
+        const fresh = await DbTestContext.build({dir});
 
-    const proxyService = {
-        start: jest.fn<() => Promise<void>>()
-    };
-
-    const mongodbProvider = new MongodbProvider({} as any, {} as any);
-
-    // Another provider that is served by a different admin tool and must not show up in mongo-express.
-    const mariadbProvider = {
-        type: "mariadb",
-        adminTool: DbAdminTool.PHPMYADMIN,
-        make: (params: any) => ({
-            ...params,
-            containerName: `mariadb-${params.name}.ws`,
-            isExternal: !!params.host,
-            toObject: () => params
-        }),
-        adminServer: (instance: any) => ({name: instance.name, host: instance.containerName})
-    };
-
-    const providers = [mariadbProvider, mongodbProvider];
-
-    const make = () => {
-        const configService = new DbConfigService({fs: new FileSystem(Path.join(dir, "plugins", "db"), vol as unknown as FileSystemDriver)} as any),
-              registry = {
-                  has: (type: string) => providers.some((provider) => provider.type === type),
-                  get: (type: string) => providers.find((provider) => provider.type === type),
-                  all: () => providers
-              },
-              repository = new DbInstanceRepository(configService, registry as any);
-
-        return {
-            configService,
-            repository,
-            service: new MongoExpressService(
-                dockerService as any,
-                proxyService as any,
-                configService,
-                new AdminServerService(dockerService as any, repository, registry as any)
-            )
-        };
+        return fresh.get(MongoExpressService).settings;
     };
 
     const PER_INSTANCE = "mongo-express-{name}.workspace",
@@ -92,31 +53,23 @@ describe("MongoExpressService", () => {
         repository.save(new MongodbInstance({name, provider: DbProvider.MONGODB, username: "root", password: "pw", ...extra}));
     };
 
-    // The containers of the instances, which are not the ones of the admin tool.
-    const running = (...names: string[]) => {
-        const instanceContainer = {inspect: async () => ({State: {Running: true}})};
-
-        dockerService.getContainer.mockImplementation(async (name) => names.includes(name) ? instanceContainer : null);
-    };
-
-    const existing = (...names: string[]) => {
-        dockerService.listContainer.mockResolvedValue(names.map((name) => ({Names: [`/${name}`]})));
+    const existing = async (...names: string[]) => {
+        for(const name of names) {
+            await ctx.create(name, {labels: {"wocker.type": "db-admin", "wocker.name": "mongo-express"}});
+        }
     };
 
     const created = () => dockerService.createContainer.mock.calls.map(([params]) => params);
     const env = (index = 0) => created()[index].env as Record<string, string>;
 
-    beforeEach(() => {
+    beforeEach(async () => {
         vol.reset();
         dir = "/wocker";
 
         jest.resetAllMocks();
 
-        dockerService.getContainer.mockResolvedValue(null);
-        dockerService.listContainer.mockResolvedValue([]);
-        dockerService.createContainer.mockResolvedValue(container);
-        container.inspect.mockResolvedValue({State: {Running: false}});
-        jest.spyOn(console, "info").mockImplementation(() => {});
+        ctx = await DbTestContext.build({dir});
+        ({dockerService, proxyService} = ctx);
     });
 
     afterEach(() => {
@@ -126,7 +79,7 @@ describe("MongoExpressService", () => {
 
     it("is an admin tool called mongo-express, which MongoDB declares as its own", () => {
         expect(make().service.tool).toBe("mongo-express");
-        expect(mongodbProvider.adminTool).toBe(make().service.tool);
+        expect(ctx.get(MongodbProvider).adminTool).toBe(make().service.tool);
     });
 
     describe("settings", () => {
@@ -148,7 +101,7 @@ describe("MongoExpressService", () => {
             const {service, repository} = make();
 
             add(repository, "docs");
-            running("mongodb-docs.ws");
+            await ctx.run("mongodb-docs.ws");
 
             await service.start();
 
@@ -160,7 +113,7 @@ describe("MongoExpressService", () => {
 
             enable(configService);
             add(repository, "docs");
-            running("mongodb-docs.ws");
+            await ctx.run("mongodb-docs.ws");
 
             await service.start();
 
@@ -179,9 +132,9 @@ describe("MongoExpressService", () => {
                     ME_CONFIG_MONGODB_URL: "mongodb://root:pw@mongodb-docs.ws:27017"
                 }
             });
-            expect(container.start).toHaveBeenCalledTimes(1);
+            expect(await ctx.status("mongo-express-docs.workspace")).toBe("running");
             expect(proxyService.start).toHaveBeenCalledTimes(1);
-            expect(console.info).toHaveBeenCalledWith("Mongo Express started at http://mongo-express-docs.workspace");
+            expect(ctx.stdout).toContain("Mongo Express started at http://mongo-express-docs.workspace\n");
         });
 
         it("escapes the user and the password in the address", async () => {
@@ -189,7 +142,7 @@ describe("MongoExpressService", () => {
 
             enable(configService);
             add(repository, "docs", {username: "us er", password: "p@ss:w/rd?#%"});
-            running("mongodb-docs.ws");
+            await ctx.run("mongodb-docs.ws");
 
             await service.start();
 
@@ -217,10 +170,10 @@ describe("MongoExpressService", () => {
             const {service, configService, repository} = make();
 
             enable(configService);
-            repository.save(mariadbProvider.make({name: "main", provider: "mariadb"}) as any);
+            repository.save(new MariadbInstance({name: "main", provider: DbProvider.MARIADB}));
             add(repository, "docs");
             add(repository, "stopped");
-            running("mariadb-main.ws", "mongodb-docs.ws");
+            await ctx.run("mariadb-main.ws", "mongodb-docs.ws");
 
             await service.start();
 
@@ -234,7 +187,7 @@ describe("MongoExpressService", () => {
                 enable(configService);
                 add(repository, "docs");
                 add(repository, "shop");
-                running("mongodb-docs.ws", "mongodb-shop.ws");
+                await ctx.run("mongodb-docs.ws", "mongodb-shop.ws");
 
                 await service.start();
 
@@ -255,8 +208,8 @@ describe("MongoExpressService", () => {
 
                 enable(configService);
                 add(repository, "docs");
-                running("mongodb-docs.ws");
-                existing("mongo-express-docs.workspace", "mongo-express-destroyed.workspace");
+                await ctx.run("mongodb-docs.ws");
+                await existing("mongo-express-docs.workspace", "mongo-express-destroyed.workspace");
 
                 await service.start();
 
@@ -277,13 +230,13 @@ describe("MongoExpressService", () => {
                 enable(configService, FIXED);
                 add(repository, "docs");
                 add(repository, "shop");
-                running("mongodb-docs.ws", "mongodb-shop.ws");
+                await ctx.run("mongodb-docs.ws", "mongodb-shop.ws");
 
                 await service.start();
 
                 expect(created().map((params) => params.name)).toEqual(["mongo-express.workspace"]);
-                expect(console.info).toHaveBeenCalledWith(
-                    "Mongo Express shows \"docs\" only: the hostname has no {name}, so there is one container. Not shown: shop"
+                expect(ctx.stdout).toContain(
+                    "Mongo Express shows \"docs\" only: the hostname has no {name}, so there is one container. Not shown: shop\n"
                 );
             });
         });
@@ -293,7 +246,7 @@ describe("MongoExpressService", () => {
         it("removes all its containers", async () => {
             const {service} = make();
 
-            existing("mongo-express-docs.workspace", "mongo-express-shop.workspace");
+            await existing("mongo-express-docs.workspace", "mongo-express-shop.workspace");
 
             await service.stop();
 
@@ -310,7 +263,7 @@ describe("MongoExpressService", () => {
 
             await service.configure({enable: true});
 
-            expect(make().service.settings).toEqual({enabled: true, hostname: "mongo-express-{name}.workspace"});
+            expect(await storedSettings()).toEqual({enabled: true, hostname: "mongo-express-{name}.workspace"});
             expect(created().map((params) => params.name)).toEqual(["mongo-express-remote.workspace"]);
         });
 
@@ -318,11 +271,11 @@ describe("MongoExpressService", () => {
             const {service, configService} = make();
 
             enable(configService);
-            existing("mongo-express-docs.workspace");
+            await existing("mongo-express-docs.workspace");
 
             await service.configure({disable: true});
 
-            expect(make().service.settings.enabled).toBe(false);
+            expect((await storedSettings()).enabled).toBe(false);
             expect(dockerService.removeContainer).toHaveBeenCalledWith("mongo-express-docs.workspace");
         });
 
@@ -332,7 +285,7 @@ describe("MongoExpressService", () => {
             await make().service.configure();
 
             expect(prompts.promptInput).toHaveBeenCalledWith(expect.objectContaining({default: "mongo-express-{name}.workspace"}));
-            expect(make().service.settings.hostname).toBe("asked-{name}.workspace");
+            expect((await storedSettings()).hostname).toBe("asked-{name}.workspace");
         });
     });
 });

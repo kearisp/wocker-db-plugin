@@ -1,44 +1,21 @@
 import {describe, it, expect, jest, beforeEach, afterEach} from "@jest/globals";
-import {FileSystem, FileSystemDriver} from "@wocker/core";
 import {vol} from "memfs";
-import {PassThrough} from "stream";
 import Path from "path";
+import {DbTestContext} from "../../test/DbTestContext";
 import {MariadbProvider} from "./MariadbProvider";
 import {MariadbInstance} from "../makes/MariadbInstance";
-import {BackupService} from "../services/BackupService";
 import {DbProvider} from "../types/DbProvider";
 import {StorageType} from "../types/StorageType";
 
 
 describe("MariadbProvider", () => {
-    let dir: string,
+    let ctx: DbTestContext,
+        dockerService: DbTestContext["dockerService"],
+        dir: string,
         appDir: string,
         pluginDir: string;
 
-    const container = {
-        inspect: jest.fn<() => Promise<any>>(),
-        start: jest.fn<() => Promise<void>>()
-    };
-
-    const dockerService = {
-        pullImage: jest.fn<(tag: string) => Promise<void>>(),
-        removeContainer: jest.fn<(name: string) => Promise<void>>(),
-        getContainer: jest.fn<(name: string) => Promise<any>>(),
-        createContainer: jest.fn<(params: any) => Promise<any>>(),
-        hasVolume: jest.fn<(name: string) => Promise<boolean>>(),
-        createVolume: jest.fn<(name: string) => Promise<void>>(),
-        rmVolume: jest.fn<(name: string) => Promise<void>>()
-    };
-
-    const make = () => {
-        const appFs = new FileSystem(appDir, vol as unknown as FileSystemDriver),
-              backupService = new BackupService(appFs as any, {fs: new FileSystem(pluginDir, vol as unknown as FileSystemDriver)} as any);
-
-        return {
-            backupService,
-            provider: new MariadbProvider(appFs, dockerService as any, backupService)
-        };
-    };
+    const make = () => ({provider: ctx.get(MariadbProvider)});
 
     const instance = (params: Partial<MariadbInstance.Params> = {}) => {
         return new MariadbInstance({
@@ -51,7 +28,7 @@ describe("MariadbProvider", () => {
         });
     };
 
-    beforeEach(() => {
+    beforeEach(async () => {
         vol.reset();
         dir = "/wocker";
         appDir = Path.join(dir, "app");
@@ -61,10 +38,8 @@ describe("MariadbProvider", () => {
 
         jest.resetAllMocks();
 
-        dockerService.getContainer.mockResolvedValue(null);
-        dockerService.hasVolume.mockResolvedValue(false);
-        dockerService.createContainer.mockResolvedValue(container);
-        container.inspect.mockResolvedValue({State: {Running: false}});
+        ctx = await DbTestContext.build({dir: appDir});
+        dockerService = ctx.dockerService;
     });
 
     afterEach(() => {
@@ -92,7 +67,7 @@ describe("MariadbProvider", () => {
                 ports: undefined
             });
             expect(vol.existsSync(dataPath)).toBe(true);
-            expect(container.start).toHaveBeenCalledTimes(1);
+            expect(await ctx.status("mariadb-main.ws")).toBe("running");
         });
 
         it("keeps the container and the data of an instance that was migrated under another name where they were", async () => {
@@ -115,7 +90,7 @@ describe("MariadbProvider", () => {
         });
 
         it("keeps an existing volume and a custom volume name", async () => {
-            dockerService.hasVolume.mockResolvedValue(true);
+            await ctx.createVolumes("shared");
 
             await make().provider.start(instance({storage: StorageType.VOLUME, volume: "shared"}));
 
@@ -134,12 +109,12 @@ describe("MariadbProvider", () => {
         });
 
         it("only starts a container that already exists", async () => {
-            dockerService.getContainer.mockResolvedValue(container);
+            await ctx.create("mariadb-main.ws");
 
             await make().provider.start(instance());
 
             expect(dockerService.createContainer).not.toHaveBeenCalled();
-            expect(container.start).toHaveBeenCalledTimes(1);
+            expect(await ctx.status("mariadb-main.ws")).toBe("running");
         });
 
         it("recreates the container on restart", async () => {
@@ -214,19 +189,21 @@ describe("MariadbProvider", () => {
         });
 
         it("removes the default volume", async () => {
-            dockerService.hasVolume.mockResolvedValue(true);
+            await ctx.create("mariadb-main.ws", {volumes: ["wocker-mariadb-main:/data"]});
 
             await make().provider.destroy(instance({storage: StorageType.VOLUME}));
 
             expect(dockerService.rmVolume).toHaveBeenCalledWith("wocker-mariadb-main");
+            expect(await ctx.volumes()).toEqual([]);
         });
 
         it("keeps a custom volume", async () => {
-            dockerService.hasVolume.mockResolvedValue(true);
+            await ctx.create("mariadb-main.ws", {volumes: ["shared:/data"]});
 
             await make().provider.destroy(instance({storage: StorageType.VOLUME, volume: "shared"}));
 
             expect(dockerService.rmVolume).not.toHaveBeenCalled();
+            expect(await ctx.volumes()).toEqual(["shared"]);
         });
 
         it("does not touch an external instance", async () => {
@@ -279,42 +256,18 @@ describe("MariadbProvider", () => {
         });
 
         it("writes a new backup into the directory of this plugin", async () => {
-            const stream = new PassThrough(),
-                  exec = jest.fn<(params: any) => void>();
-
-            jest.spyOn(console, "info").mockImplementation(() => {});
-
-            dockerService.getContainer.mockResolvedValue({
-                modem: {
-                    demuxStream: (source: PassThrough, stdout: NodeJS.WritableStream) => {
-                        source.on("data", (chunk: Buffer) => stdout.write(chunk));
-                    }
-                },
-                exec: async (params: any) => {
-                    exec(params);
-
-                    return {
-                        start: async () => stream,
-                        inspect: async () => ({ExitCode: 0})
-                    };
-                }
-            });
-
-            const done = make().provider.backup(instance(), {database: "shop", filename: "b.sql"});
-
-            await new Promise((resolve) => setTimeout(resolve, 20));
-
-            // A multibyte character split between two chunks must survive.
             const bytes = Buffer.from("-- привіт\n");
 
-            stream.write(bytes.subarray(0, 8));
-            stream.end(bytes.subarray(8));
+            await ctx.run("mariadb-main.ws");
 
-            await done;
+            // A multibyte character split between two chunks must survive.
+            ctx.exec.for("mariadb-main.ws").reply({stdout: [bytes.subarray(0, 8), bytes.subarray(8)]});
+
+            await make().provider.backup(instance(), {database: "shop", filename: "b.sql"});
 
             expect(vol.readFileSync(Path.join(backupDir(), "b.sql"), "utf8")).toBe("-- привіт\n");
             expect(vol.existsSync(Path.join(appDir, "plugins", "mariadb"))).toBe(false);
-            expect(exec).toHaveBeenCalledWith({
+            expect(ctx.exec.calls[0].params).toEqual({
                 Cmd: ["mariadb-dump", "-uroot", "-proot", "shop", "--add-drop-table", "--hex-blob"],
                 AttachStdin: false,
                 AttachStdout: true,
@@ -348,7 +301,11 @@ describe("MariadbProvider", () => {
     });
 
     describe("fromLegacy", () => {
-        const {provider} = {provider: new MariadbProvider({} as any, {} as any, {} as any)};
+        let provider: MariadbProvider;
+
+        beforeEach(() => {
+            provider = make().provider;
+        });
 
         it("reads a config of the old plugin", () => {
             const legacy = provider.fromLegacy({

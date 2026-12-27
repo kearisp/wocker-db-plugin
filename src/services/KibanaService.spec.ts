@@ -1,18 +1,17 @@
 import {describe, it, expect, jest, beforeEach, afterEach} from "@jest/globals";
-import {FileSystem, FileSystemDriver} from "@wocker/core";
 import {vol} from "memfs";
-import Path from "path";
-import {PassThrough} from "stream";
+import {DbTestContext} from "../../test/DbTestContext";
 import {KibanaService} from "./KibanaService";
-import {AdminServerService} from "./AdminServerService";
 import {DbConfigService} from "./DbConfigService";
 import {ElasticInstance} from "../makes/ElasticInstance";
+import {MariadbInstance} from "../makes/MariadbInstance";
 import {ElasticProvider} from "../providers/ElasticProvider";
 import {DbInstanceRepository} from "../repositories/DbInstanceRepository";
 import {DbAdminTool} from "../types/DbAdminTool";
 import {DbProvider} from "../types/DbProvider";
 
 jest.mock("@wocker/prompts", () => ({
+    ...jest.requireActual<object>("@wocker/prompts"),
     promptConfirm: jest.fn(),
     promptInput: jest.fn(),
     promptSelect: jest.fn()
@@ -25,64 +24,22 @@ const prompts = require("@wocker/prompts") as {
 
 
 describe("KibanaService", () => {
-    let dir: string,
-        setupExitCode: number;
+    let ctx: DbTestContext,
+        dockerService: DbTestContext["dockerService"],
+        proxyService: DbTestContext["proxyService"],
+        dir: string;
 
-    const container = {
-        inspect: jest.fn<() => Promise<any>>(),
-        start: jest.fn<() => Promise<void>>()
-    };
+    const make = () => ({
+        configService: ctx.get(DbConfigService),
+        repository: ctx.get(DbInstanceRepository),
+        service: ctx.get(KibanaService)
+    });
 
-    const dockerService = {
-        getContainer: jest.fn<(name: string) => Promise<any>>(),
-        listContainer: jest.fn<(params: any) => Promise<any[]>>(),
-        removeContainer: jest.fn<(name: string) => Promise<void>>(),
-        createContainer: jest.fn<(params: any) => Promise<any>>(),
-        pullImage: jest.fn<(tag: string) => Promise<void>>()
-    };
+    // What a new process would read from the config file.
+    const storedSettings = async () => {
+        const fresh = await DbTestContext.build({dir});
 
-    const proxyService = {
-        start: jest.fn<() => Promise<void>>()
-    };
-
-    const execs: any[] = [];
-
-    const elasticProvider = new ElasticProvider({} as any);
-
-    // Another provider that is served by a different admin tool and must not show up in Kibana.
-    const mariadbProvider = {
-        type: "mariadb",
-        adminTool: DbAdminTool.PHPMYADMIN,
-        make: (params: any) => ({
-            ...params,
-            containerName: `mariadb-${params.name}.ws`,
-            isExternal: !!params.host,
-            toObject: () => params
-        }),
-        adminServer: (instance: any) => ({name: instance.name, host: instance.containerName})
-    };
-
-    const providers = [mariadbProvider, elasticProvider];
-
-    const make = () => {
-        const configService = new DbConfigService({fs: new FileSystem(Path.join(dir, "plugins", "db"), vol as unknown as FileSystemDriver)} as any),
-              registry = {
-                  has: (type: string) => providers.some((provider) => provider.type === type),
-                  get: (type: string) => providers.find((provider) => provider.type === type),
-                  all: () => providers
-              },
-              repository = new DbInstanceRepository(configService, registry as any);
-
-        return {
-            configService,
-            repository,
-            service: new KibanaService(
-                dockerService as any,
-                proxyService as any,
-                configService,
-                new AdminServerService(dockerService as any, repository, registry as any)
-            )
-        };
+        return fresh.get(KibanaService).settings;
     };
 
     // With the placeholder there is a container for every instance, without it there is one.
@@ -97,50 +54,23 @@ describe("KibanaService", () => {
         repository.save(new ElasticInstance({name, provider: DbProvider.ELASTIC, ...extra}));
     };
 
-    // The containers of the instances, which are not the ones of the admin tool. They can run commands, too.
-    const running = (...names: string[]) => {
-        const instanceContainer = {
-            inspect: async () => ({State: {Running: true}}),
-            exec: async (params: any) => {
-                execs.push(params);
-
-                return {
-                    start: async () => {
-                        const stream = new PassThrough();
-
-                        setImmediate(() => stream.end());
-
-                        return stream;
-                    },
-                    inspect: async () => ({ExitCode: setupExitCode})
-                };
-            }
-        };
-
-        dockerService.getContainer.mockImplementation(async (name) => names.includes(name) ? instanceContainer : null);
-    };
-
-    // The containers of Kibana that are already there
-    const existing = (...names: string[]) => {
-        dockerService.listContainer.mockResolvedValue(names.map((name) => ({Names: [`/${name}`]})));
+    const existing = async (...names: string[]) => {
+        for(const name of names) {
+            await ctx.create(name, {labels: {"wocker.type": "db-admin", "wocker.name": "kibana"}});
+        }
     };
 
     const created = () => dockerService.createContainer.mock.calls.map(([params]) => params);
     const env = (index = 0) => created()[index].env as Record<string, string>;
 
-    beforeEach(() => {
+    beforeEach(async () => {
         vol.reset();
         dir = "/wocker";
-        setupExitCode = 0;
-        execs.length = 0;
 
         jest.resetAllMocks();
 
-        dockerService.getContainer.mockResolvedValue(null);
-        dockerService.listContainer.mockResolvedValue([]);
-        dockerService.createContainer.mockResolvedValue(container);
-        container.inspect.mockResolvedValue({State: {Running: false}});
-        jest.spyOn(console, "info").mockImplementation(() => {});
+        ctx = await DbTestContext.build({dir});
+        ({dockerService, proxyService} = ctx);
     });
 
     afterEach(() => {
@@ -150,7 +80,7 @@ describe("KibanaService", () => {
 
     it("is an admin tool called kibana, which Elasticsearch declares as its own", () => {
         expect(make().service.tool).toBe("kibana");
-        expect(elasticProvider.adminTool).toBe(make().service.tool);
+        expect(ctx.get(ElasticProvider).adminTool).toBe(make().service.tool);
     });
 
     describe("settings", () => {
@@ -172,7 +102,7 @@ describe("KibanaService", () => {
             const {service, repository} = make();
 
             add(repository, "search");
-            running("elastic-search.ws");
+            await ctx.run("elastic-search.ws");
 
             await service.start();
 
@@ -185,7 +115,7 @@ describe("KibanaService", () => {
 
             enable(configService);
             add(repository, "search");
-            running("elastic-search.ws");
+            await ctx.run("elastic-search.ws");
 
             await service.start();
 
@@ -203,10 +133,10 @@ describe("KibanaService", () => {
                     ELASTICSEARCH_HOSTS: "http://elastic-search.ws:9200"
                 }
             });
-            expect(execs).toHaveLength(0);
-            expect(container.start).toHaveBeenCalledTimes(1);
+            expect(ctx.exec.calls).toHaveLength(0);
+            expect(await ctx.status("kibana-search.workspace")).toBe("running");
             expect(proxyService.start).toHaveBeenCalledTimes(1);
-            expect(console.info).toHaveBeenCalledWith("Kibana started at http://kibana-search.workspace");
+            expect(ctx.stdout).toContain("Kibana started at http://kibana-search.workspace\n");
         });
 
         it("connects to an external instance on its own host and port", async () => {
@@ -218,7 +148,7 @@ describe("KibanaService", () => {
             await service.start();
 
             expect(env().ELASTICSEARCH_HOSTS).toBe("http://es.example.com:9201");
-            expect(execs).toHaveLength(0);
+            expect(ctx.exec.calls).toHaveLength(0);
         });
 
         it("skips an instance that is stopped or whose container is not running", async () => {
@@ -228,9 +158,7 @@ describe("KibanaService", () => {
             add(repository, "stopped");
             add(repository, "exited");
             add(repository, "remote", {host: "es.example.com"});
-            dockerService.getContainer.mockImplementation(async (name) => {
-                return name === "elastic-exited.ws" ? {inspect: async () => ({State: {Running: false}})} : null;
-            });
+            await ctx.create("elastic-exited.ws");
 
             await service.start();
 
@@ -241,9 +169,9 @@ describe("KibanaService", () => {
             const {service, configService, repository} = make();
 
             enable(configService);
-            repository.save(mariadbProvider.make({name: "main", provider: "mariadb"}) as any);
+            repository.save(new MariadbInstance({name: "main", provider: DbProvider.MARIADB}));
             add(repository, "search");
-            running("mariadb-main.ws", "elastic-search.ws");
+            await ctx.run("mariadb-main.ws", "elastic-search.ws");
 
             await service.start();
 
@@ -255,11 +183,15 @@ describe("KibanaService", () => {
 
             enable(configService);
             add(repository, "remote", {host: "es.example.com"});
-            container.inspect.mockResolvedValue({State: {Running: true}});
+            dockerService.createContainer.mockImplementation(async (params) => {
+                await ctx.run(params.name);
+
+                return ctx.container(params.name);
+            });
 
             await service.start();
 
-            expect(container.start).not.toHaveBeenCalled();
+            expect(ctx.stdout).not.toContain("started at");
             expect(proxyService.start).not.toHaveBeenCalled();
         });
 
@@ -271,7 +203,7 @@ describe("KibanaService", () => {
                 add(repository, "search");
                 add(repository, "logs");
                 add(repository, "remote", {host: "es.example.com"});
-                running("elastic-search.ws", "elastic-logs.ws");
+                await ctx.run("elastic-search.ws", "elastic-logs.ws");
 
                 await service.start();
 
@@ -298,13 +230,14 @@ describe("KibanaService", () => {
                 enable(configService);
                 add(repository, "search");
                 add(repository, "logs");
-                running("elastic-search.ws", "elastic-logs.ws");
+                await ctx.run("elastic-search.ws", "elastic-logs.ws");
 
                 await service.start();
 
                 expect(dockerService.pullImage).toHaveBeenCalledTimes(1);
                 expect(proxyService.start).toHaveBeenCalledTimes(1);
-                expect(container.start).toHaveBeenCalledTimes(2);
+                expect(await ctx.status("kibana-search.workspace")).toBe("running");
+                expect(await ctx.status("kibana-logs.workspace")).toBe("running");
             });
 
             it("puts the name of the instance wherever the placeholder is", async () => {
@@ -312,7 +245,7 @@ describe("KibanaService", () => {
 
                 enable(configService, "{name}.kibana.{name}.workspace");
                 add(repository, "search");
-                running("elastic-search.ws");
+                await ctx.run("elastic-search.ws");
 
                 await service.start();
 
@@ -325,11 +258,11 @@ describe("KibanaService", () => {
                 enable(configService);
                 add(repository, "search");
                 add(repository, "logs");
-                running("elastic-search.ws", "elastic-logs.ws");
+                await ctx.run("elastic-search.ws", "elastic-logs.ws");
 
                 await service.start();
 
-                expect(console.info).not.toHaveBeenCalledWith(expect.stringContaining("Not shown"));
+                expect(ctx.stdout).not.toContain("Not shown");
             });
 
             it("labels its containers, and finds all of them by the labels", async () => {
@@ -337,7 +270,7 @@ describe("KibanaService", () => {
 
                 enable(configService);
                 add(repository, "search");
-                running("elastic-search.ws");
+                await ctx.run("elastic-search.ws");
 
                 await service.start();
 
@@ -349,43 +282,25 @@ describe("KibanaService", () => {
             });
 
             describe("a container that is already there", () => {
-                // Starts once to see what the container is made from, the way the second start will see it.
-                const firstRun = async (setup: (env: ReturnType<typeof make>) => void) => {
+                const firstRun = async (setup: (env: ReturnType<typeof make>) => Promise<void> | void) => {
                     const made = make();
 
                     enable(made.configService);
-                    setup(made);
+                    await setup(made);
 
                     await made.service.start();
 
-                    const hashes = Object.fromEntries(created().map((params) => [params.name, params.labels["wocker.hash"]]));
+                    jest.clearAllMocks();
 
-                    dockerService.createContainer.mockClear();
-                    dockerService.removeContainer.mockClear();
-                    dockerService.pullImage.mockClear();
-                    proxyService.start.mockClear();
-                    container.start.mockClear();
-                    execs.length = 0;
-
-                    return {made, hashes};
-                };
-
-                const existingRunning = (hashes: Record<string, string>, state = "running") => {
-                    dockerService.listContainer.mockResolvedValue(Object.entries(hashes).map(([name, hash]) => ({
-                        Names: [`/${name}`],
-                        State: state,
-                        Labels: {"wocker.hash": hash}
-                    })));
+                    return made;
                 };
 
                 it("is left alone when it runs the way it has to, so starting one instance does not restart the others", async () => {
-                    const {made, hashes} = await firstRun(({repository}) => {
+                    const made = await firstRun(async ({repository}) => {
                         add(repository, "search");
                         add(repository, "logs");
-                        running("elastic-search.ws", "elastic-logs.ws");
+                        await ctx.run("elastic-search.ws", "elastic-logs.ws");
                     });
-
-                    existingRunning(hashes);
 
                     await made.service.start();
 
@@ -396,14 +311,13 @@ describe("KibanaService", () => {
                 });
 
                 it("is the only one left alone: a new instance gets a Kibana and the others stay", async () => {
-                    const {made, hashes} = await firstRun(({repository}) => {
+                    const made = await firstRun(async ({repository}) => {
                         add(repository, "search");
-                        running("elastic-search.ws");
+                        await ctx.run("elastic-search.ws");
                     });
 
                     add(made.repository, "logs");
-                    running("elastic-search.ws", "elastic-logs.ws");
-                    existingRunning(hashes);
+                    await ctx.run("elastic-logs.ws");
 
                     await made.service.start();
 
@@ -412,28 +326,25 @@ describe("KibanaService", () => {
                 });
 
                 it("does not set the user up again for a Kibana that is left alone", async () => {
-                    const {made, hashes} = await firstRun(({repository}) => {
+                    const made = await firstRun(async ({repository}) => {
                         add(repository, "search", {password: "pw"});
-                        running("elastic-search.ws");
+                        await ctx.run("elastic-search.ws");
                     });
 
-                    expect(hashes["kibana-search.workspace"]).toBeDefined();
-
-                    existingRunning(hashes);
+                    expect(ctx.exec.calls).toHaveLength(1);
 
                     await made.service.start();
 
-                    expect(execs).toHaveLength(0);
+                    expect(ctx.exec.calls).toHaveLength(1);
                     expect(dockerService.createContainer).not.toHaveBeenCalled();
                 });
 
                 it("is replaced when what it is made from changed", async () => {
-                    const {made, hashes} = await firstRun(({repository}) => {
+                    const made = await firstRun(async ({repository}) => {
                         add(repository, "remote", {host: "es.example.com", port: 9201});
                     });
 
                     add(made.repository, "remote", {host: "es.example.com", port: 9202});
-                    existingRunning(hashes);
 
                     await made.service.start();
 
@@ -442,11 +353,11 @@ describe("KibanaService", () => {
                 });
 
                 it("is replaced when it is not running", async () => {
-                    const {made, hashes} = await firstRun(({repository}) => {
+                    const made = await firstRun(async ({repository}) => {
                         add(repository, "remote", {host: "es.example.com"});
                     });
 
-                    existingRunning(hashes, "exited");
+                    await (await ctx.container("kibana-remote.workspace"))?.stop();
 
                     await made.service.start();
 
@@ -455,14 +366,13 @@ describe("KibanaService", () => {
                 });
 
                 it("is removed when its instance is not there any more", async () => {
-                    const {made, hashes} = await firstRun(({repository}) => {
+                    const made = await firstRun(async ({repository}) => {
                         add(repository, "search");
                         add(repository, "logs");
-                        running("elastic-search.ws", "elastic-logs.ws");
+                        await ctx.run("elastic-search.ws", "elastic-logs.ws");
                     });
 
-                    running("elastic-search.ws");
-                    existingRunning(hashes);
+                    await (await ctx.container("elastic-logs.ws"))?.stop();
 
                     await made.service.start();
 
@@ -477,8 +387,8 @@ describe("KibanaService", () => {
 
                 enable(configService);
                 add(repository, "search");
-                running("elastic-search.ws");
-                existing("kibana-search.workspace", "kibana-destroyed.workspace");
+                await ctx.run("elastic-search.ws");
+                await existing("kibana-search.workspace", "kibana-destroyed.workspace");
 
                 await service.start();
 
@@ -495,8 +405,8 @@ describe("KibanaService", () => {
                 enable(configService);
                 add(repository, "search");
                 add(repository, "logs");
-                running("elastic-search.ws");
-                existing("kibana-search.workspace", "kibana-logs.workspace");
+                await ctx.run("elastic-search.ws");
+                await existing("kibana-search.workspace", "kibana-logs.workspace");
 
                 await service.start();
 
@@ -509,7 +419,7 @@ describe("KibanaService", () => {
 
                 enable(configService);
                 add(repository, "search");
-                existing("kibana-search.workspace");
+                await existing("kibana-search.workspace");
 
                 await service.start();
 
@@ -527,14 +437,14 @@ describe("KibanaService", () => {
                 add(repository, "remote", {host: "es.example.com"});
                 add(repository, "second");
                 add(repository, "first");
-                running("elastic-first.ws", "elastic-second.ws");
+                await ctx.run("elastic-first.ws", "elastic-second.ws");
 
                 await service.start();
 
                 expect(created().map((params) => params.name)).toEqual(["kibana.workspace"]);
                 expect(env().ELASTICSEARCH_HOSTS).toBe("http://elastic-second.ws:9200");
-                expect(console.info).toHaveBeenCalledWith(
-                    "Kibana shows \"second\" only: the hostname has no {name}, so there is one container. Not shown: first, remote"
+                expect(ctx.stdout).toContain(
+                    "Kibana shows \"second\" only: the hostname has no {name}, so there is one container. Not shown: first, remote\n"
                 );
             });
 
@@ -543,12 +453,12 @@ describe("KibanaService", () => {
 
                 enable(configService, FIXED);
                 add(repository, "search");
-                running("elastic-search.ws");
+                await ctx.run("elastic-search.ws");
 
                 await service.start();
 
                 expect(created()[0].name).toBe("kibana.workspace");
-                expect(console.info).not.toHaveBeenCalledWith(expect.stringContaining("Not shown"));
+                expect(ctx.stdout).not.toContain("Not shown");
             });
         });
 
@@ -558,15 +468,15 @@ describe("KibanaService", () => {
 
                 enable(configService);
                 add(repository, "search", {password: "pw"});
-                running("elastic-search.ws");
+                await ctx.run("elastic-search.ws");
 
                 await service.start();
 
-                expect(execs).toHaveLength(1);
-                expect(execs[0].Cmd.slice(0, 2)).toEqual(["sh", "-c"]);
-                expect(execs[0].Cmd[2]).toContain("curl -sf -u \"$ES_AUTH\" -X POST");
-                expect(execs[0].Cmd[2]).toContain("http://localhost:9200/_security/user/kibana_system/_password");
-                expect(execs[0].Env).toEqual(["ES_AUTH=elastic:pw", "ES_BODY={\"password\":\"pw\"}"]);
+                expect(ctx.exec.calls).toHaveLength(1);
+                expect(ctx.exec.calls[0].params.Cmd?.slice(0, 2)).toEqual(["sh", "-c"]);
+                expect(ctx.exec.calls[0].params.Cmd?.[2]).toContain("curl -sf -u \"$ES_AUTH\" -X POST");
+                expect(ctx.exec.calls[0].params.Cmd?.[2]).toContain("http://localhost:9200/_security/user/kibana_system/_password");
+                expect(ctx.exec.calls[0].params.Env).toEqual(["ES_AUTH=elastic:pw", "ES_BODY={\"password\":\"pw\"}"]);
             });
 
             it("repeats the request until Elasticsearch is up, and gives up after a while", async () => {
@@ -574,13 +484,13 @@ describe("KibanaService", () => {
 
                 enable(configService);
                 add(repository, "search", {password: "pw"});
-                running("elastic-search.ws");
+                await ctx.run("elastic-search.ws");
 
                 await service.start();
 
-                expect(execs[0].Cmd[2]).toContain("while [ $i -lt 60 ]");
-                expect(execs[0].Cmd[2]).toContain("sleep 2");
-                expect(execs[0].Cmd[2]).toContain("exit 1");
+                expect(ctx.exec.calls[0].params.Cmd?.[2]).toContain("while [ $i -lt 60 ]");
+                expect(ctx.exec.calls[0].params.Cmd?.[2]).toContain("sleep 2");
+                expect(ctx.exec.calls[0].params.Cmd?.[2]).toContain("exit 1");
             });
 
             it("connects as that user, not as elastic, which Kibana refuses", async () => {
@@ -588,7 +498,7 @@ describe("KibanaService", () => {
 
                 enable(configService);
                 add(repository, "search", {password: "pw"});
-                running("elastic-search.ws");
+                await ctx.run("elastic-search.ws");
 
                 await service.start();
 
@@ -606,27 +516,14 @@ describe("KibanaService", () => {
 
                 const order: string[] = [];
 
-                dockerService.getContainer.mockImplementation(async () => ({
-                    inspect: async () => ({State: {Running: true}}),
-                    exec: async () => {
-                        order.push("setup");
-
-                        return {
-                            start: async () => {
-                                const stream = new PassThrough();
-
-                                setImmediate(() => stream.end());
-
-                                return stream;
-                            },
-                            inspect: async () => ({ExitCode: 0})
-                        };
-                    }
-                }));
-                dockerService.createContainer.mockImplementation(async () => {
+                await ctx.run("elastic-search.ws");
+                ctx.exec.for("elastic-search.ws").reply(() => {
+                    order.push("setup");
+                });
+                dockerService.createContainer.mockImplementation(async (params) => {
                     order.push("kibana");
 
-                    return container;
+                    return ctx.create(params.name, params);
                 });
 
                 await service.start();
@@ -639,12 +536,12 @@ describe("KibanaService", () => {
 
                 enable(configService);
                 add(repository, "search", {password: "p'\"$x\\y:z"});
-                running("elastic-search.ws");
+                await ctx.run("elastic-search.ws");
 
                 await service.start();
 
-                expect(execs[0].Cmd[2]).not.toContain("p'");
-                expect(execs[0].Env).toEqual([
+                expect(ctx.exec.calls[0].params.Cmd?.[2]).not.toContain("p'");
+                expect(ctx.exec.calls[0].params.Env).toEqual([
                     "ES_AUTH=elastic:p'\"$x\\y:z",
                     `ES_BODY=${JSON.stringify({password: "p'\"$x\\y:z"})}`
                 ]);
@@ -655,14 +552,14 @@ describe("KibanaService", () => {
 
                 enable(configService);
                 add(repository, "search", {password: "pw"});
-                running("elastic-search.ws");
-                setupExitCode = 1;
+                await ctx.run("elastic-search.ws");
+                ctx.exec.for("elastic-search.ws").reply({exitCode: 1});
 
                 await service.start();
 
                 expect(dockerService.createContainer).not.toHaveBeenCalled();
                 expect(dockerService.pullImage).not.toHaveBeenCalled();
-                expect(console.info).toHaveBeenCalledWith(expect.stringContaining("Kibana is not started for \"search\""));
+                expect(ctx.stdout).toContain("Kibana is not started for \"search\"");
             });
 
             it("starts Kibana for the other instances when one of them does not take the password", async () => {
@@ -672,24 +569,8 @@ describe("KibanaService", () => {
                 add(repository, "secured", {password: "pw"});
                 add(repository, "plain");
 
-                const plain = {inspect: async () => ({State: {Running: true}})},
-                      secured = {
-                          inspect: async () => ({State: {Running: true}}),
-                          exec: async () => ({
-                              start: async () => {
-                                  const stream = new PassThrough();
-
-                                  setImmediate(() => stream.end());
-
-                                  return stream;
-                              },
-                              inspect: async () => ({ExitCode: 1})
-                          })
-                      };
-
-                dockerService.getContainer.mockImplementation(async (name) => {
-                    return name === "elastic-secured.ws" ? secured : name === "elastic-plain.ws" ? plain : null;
-                });
+                await ctx.run("elastic-secured.ws", "elastic-plain.ws");
+                ctx.exec.for("elastic-secured.ws").reply({exitCode: 1});
 
                 await service.start();
 
@@ -705,8 +586,8 @@ describe("KibanaService", () => {
                 await service.start();
 
                 expect(dockerService.createContainer).not.toHaveBeenCalled();
-                expect(execs).toHaveLength(0);
-                expect(console.info).toHaveBeenCalledWith(expect.stringContaining("Kibana can't show \"remote\""));
+                expect(ctx.exec.calls).toHaveLength(0);
+                expect(ctx.stdout).toContain("Kibana can't show \"remote\"");
             });
 
             it("shows the next instance when the first one can't be used", async () => {
@@ -728,7 +609,7 @@ describe("KibanaService", () => {
             const {service, configService} = make();
 
             enable(configService);
-            existing("kibana-search.workspace", "kibana-logs.workspace");
+            await existing("kibana-search.workspace", "kibana-logs.workspace");
 
             await service.stop();
 
@@ -746,7 +627,7 @@ describe("KibanaService", () => {
 
             await service.configure({hostname: "k-{name}.workspace", enable: true});
 
-            expect(make().service.settings).toEqual({enabled: true, hostname: "k-{name}.workspace"});
+            expect(await storedSettings()).toEqual({enabled: true, hostname: "k-{name}.workspace"});
             expect(created().map((params) => params.name)).toEqual(["k-remote.workspace"]);
         });
 
@@ -754,11 +635,11 @@ describe("KibanaService", () => {
             const {service, configService} = make();
 
             enable(configService);
-            existing("kibana-search.workspace");
+            await existing("kibana-search.workspace");
 
             await service.configure({disable: true});
 
-            expect(make().service.settings.enabled).toBe(false);
+            expect((await storedSettings()).enabled).toBe(false);
             expect(dockerService.removeContainer).toHaveBeenCalledWith("kibana-search.workspace");
             expect(dockerService.createContainer).not.toHaveBeenCalled();
         });
@@ -768,13 +649,13 @@ describe("KibanaService", () => {
 
             enable(configService, "old-{name}.workspace");
             add(repository, "remote", {host: "es.example.com"});
-            existing("old-remote.workspace");
+            await existing("old-remote.workspace");
 
             await service.configure({hostname: "new-{name}.workspace"});
 
             expect(dockerService.removeContainer).toHaveBeenCalledWith("old-remote.workspace");
             expect(created().map((params) => params.name)).toEqual(["new-remote.workspace"]);
-            expect(make().service.settings).toEqual({enabled: true, hostname: "new-{name}.workspace"});
+            expect(await storedSettings()).toEqual({enabled: true, hostname: "new-{name}.workspace"});
         });
 
         it("asks for the hostname when nothing is passed, and says what the placeholder is", async () => {
@@ -786,7 +667,7 @@ describe("KibanaService", () => {
                 message: expect.stringContaining("{name} is replaced with the name of the instance"),
                 default: "kibana-{name}.workspace"
             }));
-            expect(make().service.settings.hostname).toBe("asked-{name}.workspace");
+            expect((await storedSettings()).hostname).toBe("asked-{name}.workspace");
         });
 
         it("does not ask when it is only switched", async () => {

@@ -4,6 +4,7 @@ import {
     Optional,
     ReadStreamService,
     StdinService,
+    StdoutService,
     StderrService,
     WriteStreamService
 } from "@wocker/core";
@@ -40,6 +41,8 @@ export class MongodbProvider extends DbProviderContract<MongodbInstance> {
     public constructor(
         protected readonly dockerService: DockerService,
         protected readonly backupService: BackupService,
+        @Optional()
+        protected readonly stdoutService: StdoutService = new WriteStreamService(process.stdout),
         @Optional()
         protected readonly stderrService: StderrService = new WriteStreamService(process.stderr),
         @Optional()
@@ -189,7 +192,7 @@ export class MongodbProvider extends DbProviderContract<MongodbInstance> {
         if(!Running) {
             await container.start();
 
-            console.info(`Started ${instance.name} at ${instance.containerName}`);
+            this.stdoutService.write(`Started ${instance.name} at ${instance.containerName}\n`);
         }
     }
 
@@ -211,7 +214,7 @@ export class MongodbProvider extends DbProviderContract<MongodbInstance> {
 
         for(const {volume, defaultVolume} of volumes) {
             if(volume !== defaultVolume) {
-                console.info(`Deletion of custom volume "${volume}" skipped.`);
+                this.stdoutService.write(`Deletion of custom volume "${volume}" skipped.\n`);
                 continue;
             }
 
@@ -299,7 +302,7 @@ export class MongodbProvider extends DbProviderContract<MongodbInstance> {
             throw new Error(`Backup failed with exit code ${code}`);
         }
 
-        console.info("Backup created");
+        this.stdoutService.write("Backup created\n");
     }
 
     public async deleteBackup(instance: MongodbInstance, options: DbProviderContract.DeleteBackupOptions = {}): Promise<void> {
@@ -325,7 +328,7 @@ export class MongodbProvider extends DbProviderContract<MongodbInstance> {
             throw new Error(`Restore failed with exit code ${code}`);
         }
 
-        console.info("Restored");
+        this.stdoutService.write("Restored\n");
     }
 
     public fromLegacy(config: unknown): DbProviderContract.Legacy {

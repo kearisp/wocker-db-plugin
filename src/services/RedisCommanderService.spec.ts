@@ -1,10 +1,9 @@
 import {describe, it, expect, jest, beforeEach, afterEach} from "@jest/globals";
-import {FileSystem, FileSystemDriver} from "@wocker/core";
 import {vol} from "memfs";
-import Path from "path";
+import {DbTestContext} from "../../test/DbTestContext";
 import {RedisCommanderService} from "./RedisCommanderService";
-import {AdminServerService} from "./AdminServerService";
 import {DbConfigService} from "./DbConfigService";
+import {MariadbInstance} from "../makes/MariadbInstance";
 import {RedisInstance} from "../makes/RedisInstance";
 import {RedisProvider} from "../providers/RedisProvider";
 import {DbInstanceRepository} from "../repositories/DbInstanceRepository";
@@ -12,6 +11,7 @@ import {DbAdminTool} from "../types/DbAdminTool";
 import {DbProvider} from "../types/DbProvider";
 
 jest.mock("@wocker/prompts", () => ({
+    ...jest.requireActual<object>("@wocker/prompts"),
     promptConfirm: jest.fn(),
     promptInput: jest.fn(),
     promptSelect: jest.fn()
@@ -24,60 +24,22 @@ const prompts = require("@wocker/prompts") as {
 
 
 describe("RedisCommanderService", () => {
-    let dir: string;
+    let ctx: DbTestContext,
+        dockerService: DbTestContext["dockerService"],
+        proxyService: DbTestContext["proxyService"],
+        dir: string;
 
-    const container = {
-        inspect: jest.fn<() => Promise<any>>(),
-        start: jest.fn<() => Promise<void>>()
-    };
+    const make = () => ({
+        configService: ctx.get(DbConfigService),
+        repository: ctx.get(DbInstanceRepository),
+        service: ctx.get(RedisCommanderService)
+    });
 
-    const dockerService = {
-        getContainer: jest.fn<(name: string) => Promise<any>>(),
-        removeContainer: jest.fn<(name: string) => Promise<void>>(),
-        createContainer: jest.fn<(params: any) => Promise<any>>(),
-        pullImage: jest.fn<(tag: string) => Promise<void>>()
-    };
+    // What a new process would read from the config file.
+    const storedSettings = async () => {
+        const fresh = await DbTestContext.build({dir});
 
-    const proxyService = {
-        start: jest.fn<() => Promise<void>>()
-    };
-
-    const redisProvider = new RedisProvider({} as any, {} as any);
-
-    // Another provider that is served by a different admin tool and must not show up in Redis Commander.
-    const mariadbProvider = {
-        type: "mariadb",
-        adminTool: DbAdminTool.PHPMYADMIN,
-        make: (params: any) => ({
-            ...params,
-            containerName: `mariadb-${params.name}.ws`,
-            isExternal: !!params.host,
-            toObject: () => params
-        }),
-        adminServer: (instance: any) => ({name: instance.name, host: instance.containerName})
-    };
-
-    const providers = [mariadbProvider, redisProvider];
-
-    const make = () => {
-        const configService = new DbConfigService({fs: new FileSystem(Path.join(dir, "plugins", "db"), vol as unknown as FileSystemDriver)} as any),
-              registry = {
-                  has: (type: string) => providers.some((provider) => provider.type === type),
-                  get: (type: string) => providers.find((provider) => provider.type === type),
-                  all: () => providers
-              },
-              repository = new DbInstanceRepository(configService, registry as any);
-
-        return {
-            configService,
-            repository,
-            service: new RedisCommanderService(
-                dockerService as any,
-                proxyService as any,
-                configService,
-                new AdminServerService(dockerService as any, repository, registry as any)
-            )
-        };
+        return fresh.get(RedisCommanderService).settings;
     };
 
     const enable = (configService: DbConfigService, hostname = "commander.workspace") => {
@@ -88,25 +50,16 @@ describe("RedisCommanderService", () => {
         repository.save(new RedisInstance({name, provider: DbProvider.REDIS, ...extra}));
     };
 
-    // The containers of the instances, which are not the one of the admin tool.
-    const running = (...names: string[]) => {
-        const instanceContainer = {inspect: async () => ({State: {Running: true}})};
-
-        dockerService.getContainer.mockImplementation(async (name) => names.includes(name) ? instanceContainer : null);
-    };
-
     const hosts = () => dockerService.createContainer.mock.calls[0][0].env.REDIS_HOSTS as string;
 
-    beforeEach(() => {
+    beforeEach(async () => {
         vol.reset();
         dir = "/wocker";
 
         jest.resetAllMocks();
 
-        dockerService.getContainer.mockResolvedValue(null);
-        dockerService.createContainer.mockResolvedValue(container);
-        container.inspect.mockResolvedValue({State: {Running: false}});
-        jest.spyOn(console, "info").mockImplementation(() => {});
+        ctx = await DbTestContext.build({dir});
+        ({dockerService, proxyService} = ctx);
     });
 
     afterEach(() => {
@@ -116,7 +69,7 @@ describe("RedisCommanderService", () => {
 
     it("is an admin tool called redis-commander, which Redis declares as its own", () => {
         expect(make().service.tool).toBe("redis-commander");
-        expect(redisProvider.adminTool).toBe(make().service.tool);
+        expect(ctx.get(RedisProvider).adminTool).toBe(make().service.tool);
     });
 
     describe("settings", () => {
@@ -138,7 +91,7 @@ describe("RedisCommanderService", () => {
             const {service, repository} = make();
 
             add(repository, "cache");
-            running("redis-cache.ws");
+            await ctx.run("redis-cache.ws");
 
             await service.start();
 
@@ -151,7 +104,7 @@ describe("RedisCommanderService", () => {
 
             enable(configService);
             add(repository, "cache");
-            running("redis-cache.ws");
+            await ctx.run("redis-cache.ws");
 
             await service.start();
 
@@ -167,9 +120,9 @@ describe("RedisCommanderService", () => {
                     REDIS_HOSTS: "cache:redis-cache.ws:6379"
                 }
             });
-            expect(container.start).toHaveBeenCalledTimes(1);
+            expect(await ctx.status("commander.workspace")).toBe("running");
             expect(proxyService.start).toHaveBeenCalledTimes(1);
-            expect(console.info).toHaveBeenCalledWith("Redis Commander started at http://commander.workspace");
+            expect(ctx.stdout).toContain("Redis Commander started at http://commander.workspace\n");
         });
 
         it("removes the container of the previous run before it creates a new one", async () => {
@@ -177,7 +130,7 @@ describe("RedisCommanderService", () => {
 
             enable(configService);
             add(repository, "cache");
-            running("redis-cache.ws");
+            await ctx.run("redis-cache.ws");
 
             await service.start();
 
@@ -193,7 +146,7 @@ describe("RedisCommanderService", () => {
             add(repository, "cache", {password: "pw"});
             add(repository, "remote", {host: "cache.example.com", port: 6380, password: "secret"});
             add(repository, "plain", {host: "plain.example.com"});
-            running("redis-cache.ws");
+            await ctx.run("redis-cache.ws");
 
             await service.start();
 
@@ -211,7 +164,7 @@ describe("RedisCommanderService", () => {
             add(repository, "remote", {host: "cache.example.com"});
             add(repository, "stopped");
             add(repository, "cache");
-            running("redis-cache.ws");
+            await ctx.run("redis-cache.ws");
 
             await service.start();
 
@@ -224,9 +177,7 @@ describe("RedisCommanderService", () => {
             enable(configService);
             add(repository, "cache");
             add(repository, "remote", {host: "cache.example.com"});
-            dockerService.getContainer.mockImplementation(async (name) => {
-                return name === "redis-cache.ws" ? {inspect: async () => ({State: {Running: false}})} : null;
-            });
+            await ctx.create("redis-cache.ws");
 
             await service.start();
 
@@ -237,9 +188,9 @@ describe("RedisCommanderService", () => {
             const {service, configService, repository} = make();
 
             enable(configService);
-            repository.save(mariadbProvider.make({name: "main", provider: "mariadb"}) as any);
+            repository.save(new MariadbInstance({name: "main", provider: DbProvider.MARIADB}));
             add(repository, "cache");
-            running("mariadb-main.ws", "redis-cache.ws");
+            await ctx.run("mariadb-main.ws", "redis-cache.ws");
 
             await service.start();
 
@@ -284,7 +235,7 @@ describe("RedisCommanderService", () => {
             await service.start();
 
             expect(hosts()).toBe("good:good.example.com:6379");
-            expect(console.info).toHaveBeenCalledWith(expect.stringContaining("can't show \"bad\""));
+            expect(ctx.stdout).toContain("can't show \"bad\"");
         });
 
         it("does not start a second time a container that is running", async () => {
@@ -292,11 +243,15 @@ describe("RedisCommanderService", () => {
 
             enable(configService);
             add(repository, "remote", {host: "cache.example.com"});
-            container.inspect.mockResolvedValue({State: {Running: true}});
+            dockerService.createContainer.mockImplementation(async (params) => {
+                await ctx.run(params.name);
+
+                return ctx.container(params.name);
+            });
 
             await service.start();
 
-            expect(container.start).not.toHaveBeenCalled();
+            expect(ctx.stdout).not.toContain("started at");
             expect(proxyService.start).not.toHaveBeenCalled();
         });
 
@@ -346,7 +301,7 @@ describe("RedisCommanderService", () => {
 
             await service.configure({hostname: "commander.workspace", enable: true});
 
-            expect(make().service.settings).toEqual({enabled: true, hostname: "commander.workspace"});
+            expect(await storedSettings()).toEqual({enabled: true, hostname: "commander.workspace"});
             expect(dockerService.createContainer).toHaveBeenCalledTimes(1);
         });
 
@@ -357,7 +312,7 @@ describe("RedisCommanderService", () => {
 
             await service.configure({disable: true});
 
-            expect(make().service.settings.enabled).toBe(false);
+            expect((await storedSettings()).enabled).toBe(false);
             expect(dockerService.removeContainer).toHaveBeenCalledWith("commander.workspace");
             expect(dockerService.createContainer).not.toHaveBeenCalled();
         });
@@ -370,7 +325,7 @@ describe("RedisCommanderService", () => {
             await service.configure({hostname: "new.workspace"});
 
             expect(dockerService.removeContainer).toHaveBeenCalledWith("old.workspace");
-            expect(make().service.settings).toEqual({enabled: true, hostname: "new.workspace"});
+            expect(await storedSettings()).toEqual({enabled: true, hostname: "new.workspace"});
         });
 
         it("asks for the hostname when nothing is passed", async () => {
@@ -379,7 +334,7 @@ describe("RedisCommanderService", () => {
             await make().service.configure();
 
             expect(prompts.promptInput).toHaveBeenCalledWith(expect.objectContaining({default: "redis-commander.workspace"}));
-            expect(make().service.settings.hostname).toBe("asked.workspace");
+            expect((await storedSettings()).hostname).toBe("asked.workspace");
         });
 
         it("does not ask when it is only switched", async () => {
